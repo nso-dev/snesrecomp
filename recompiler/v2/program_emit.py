@@ -828,11 +828,7 @@ def emit_dispatch_table(manifest: ProgramManifest, emitted_variants: Mapping,
     if module_prefix:
         # The table and every body it names live in this module's namespace.
         lines.append(f"#include \"{MODULE_NAMESPACE_HEADER}\"")
-    lines.append("")
-    for pc24 in known_pcs:
-        base = base_name(pc24)
-        for m, x in sorted(emitted_variants.get(pc24, ())):
-            lines.append(f"RecompReturn {base}_M{m}X{x}(CpuState *cpu);")
+    lines.append('#include "generated_decls.h"')
     lines.extend(["", "const DispatchEntry g_dispatch_table[] = {"])
     if not known_pcs:
         lines.append("    { 0xFFFFFFu, { NULL, NULL, NULL, NULL }, 0 },")
@@ -960,7 +956,7 @@ def _bank_cache_key(bank: int, manifest: ProgramManifest, rom_digest: str,
                     module_prefix: str | None = None,
                     instruction_blocks: bool = False,
                     region_paced: bool = False,
-                    aot_resume: bool = False) -> str:
+                    aot_resume: bool = True) -> str:
     nodes = [
         (key.manifest_key, node.digest, node.disposition.value)
         for key, node in sorted(manifest.nodes.items())
@@ -1013,7 +1009,7 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
                  enable_hle: bool = True,
                  instruction_blocks: bool = False,
                  region_paced: bool = False,
-                 aot_resume: bool = False,
+                 aot_resume: bool = True,
                  shard_threshold_bytes: int = 4 * 1024 * 1024,
                  shard_pc_span: int = 0x0800,
                  check_link_closure: bool = True,
@@ -1254,12 +1250,18 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
 
         planned = {
             *planned_bank_outputs,
+            "generated_decls.h",
             "dispatch_v2.c",
             "unresolved_stubs_v2.c",
             MODULE_DESCRIPTOR_SOURCE,
         }
         if source_collector is not None:
             planned.update({"source_reads.json", "source_reads_v2.c"})
+        else:
+            for stale_sr in ("source_reads.json", "source_reads_v2.c"):
+                stale_sr_path = staging / stale_sr
+                if stale_sr_path.exists():
+                    stale_sr_path.unlink()
         if mod_hook_decls:
             planned.add(MOD_HOOK_SOURCE)
         if mod_operand_offsets:
@@ -1286,6 +1288,27 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
             if stale.name not in planned:
                 stale.unlink()
 
+        decl_lines = [
+            "/* Auto-generated shared forward declarations. Do NOT hand-edit. */",
+            "#pragma once",
+            '#include "cpu_state.h"',
+        ]
+        if module_prefix:
+            decl_lines.append(f'#include "{MODULE_NAMESPACE_HEADER}"')
+        decl_lines.append("")
+        decl_names = set()
+        for pc24, modes in emitted.items():
+            base = name_for_pc.get(
+                pc24, f"bank_{(pc24 >> 16) & 0xFF:02X}_{pc24 & 0xFFFF:04X}")
+            for m, x in modes:
+                decl_names.add(f"{base}_M{m}X{x}")
+        for alias_name, (_pc24, modes, _interrupt) in host_alias_entries.items():
+            for m, x in modes:
+                decl_names.add(f"{alias_name}_M{m}X{x}")
+        for sym in sorted(decl_names):
+            decl_lines.append(f"RecompReturn {sym}(CpuState *cpu);")
+        decl_lines.append("")
+        write_if_changed(staging / "generated_decls.h", "\n".join(decl_lines))
         write_if_changed(
             staging / "dispatch_v2.c",
             emit_dispatch_table(manifest, emitted, name_for_pc, inline_arg_map,

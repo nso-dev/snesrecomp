@@ -33,16 +33,10 @@ def _with_referenced_variant_declarations(source: str) -> str:
     marker = source.find(_FORWARD_DECL_MARKER)
     if marker < 0:
         raise ValueError("emitted source lacks forward declarations")
-    references = sorted(set(_VARIANT_CALL_NAME_RE.findall(source)))
-    if not references:
+    first_fn = _TOP_LEVEL_CPU_FN_RE.search(source)
+    if first_fn is None:
         return source
-    line_end = source.find("\n", marker)
-    if line_end < 0:
-        line_end = len(source)
-    declarations = "".join(
-        f"RecompReturn {name}(CpuState *cpu);\n"
-        for name in references)
-    return source[:line_end + 1] + declarations + source[line_end + 1:]
+    return source[:marker] + '#include "generated_decls.h"\n\n' + source[first_fn.start():]
 
 
 def split_bank_translation_units(
@@ -74,7 +68,7 @@ def split_bank_translation_units(
             f"bank ${bank:02X}: emitted source lacks forward declarations")
     include_preamble = preamble[:marker].rstrip() + "\n\n"
 
-    chunks: dict[int, list[str]] = {}
+    entries: list[tuple[int, str]] = []
     for index, match in enumerate(matches):
         end = matches[index + 1].start() \
             if index + 1 < len(matches) else len(source)
@@ -90,25 +84,30 @@ def split_bank_translation_units(
             raise ValueError(
                 f"bank ${bank:02X}: cannot assign generated function "
                 f"{symbol!r} to a stable PC shard")
-        pc16 = int(pc) & 0xFFFF
-        part = max(0, (pc16 - 0x8000) // pc_span)
+        entries.append((int(pc) & 0xFFFF, body))
+
+    # HiROM banks map $0000-$FFFF while LoROM banks map $8000-$FFFF. Keep LoROM
+    # shard indices anchored at $8000, and anchor banks with low-half entries
+    # at $0000 so $0000-$7FFF functions shard evenly instead of collapsing into
+    # part 0.
+    base_pc = 0x0000 if any(pc16 < 0x8000 for pc16, _ in entries) else 0x8000
+
+    chunks: dict[int, list[str]] = {}
+    for pc16, body in entries:
+        part = (pc16 - base_pc) // pc_span
         chunks.setdefault(part, []).append(body)
 
     outputs: dict[str, str] = {}
     for part, bodies in sorted(chunks.items()):
         joined = "\n".join(bodies)
-        references = sorted(set(_VARIANT_CALL_NAME_RE.findall(joined)))
-        declarations = "".join(
-            f"RecompReturn {name}(CpuState *cpu);\n"
-            for name in references)
-        start = 0x8000 + part * pc_span
+        start = base_pc + part * pc_span
         end = min(0xFFFF, start + pc_span - 1)
         part_header = (
             f"/* Split translation unit: bank ${bank:02X}, part {part:02X}; "
             f"entry PCs ${start:04X}-${end:04X}. */\n")
         outputs[f"bank{bank:02x}_part{part:02x}_v2.c"] = (
-            include_preamble + part_header + "\n" + declarations + "\n"
-            + joined.rstrip() + "\n")
+            include_preamble + '#include "generated_decls.h"\n\n'
+            + part_header + "\n" + joined.rstrip() + "\n")
     return outputs
 
 

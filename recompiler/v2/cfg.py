@@ -119,6 +119,12 @@ def _identify_leaders(graph: FunctionDecodeGraph,
             leaders.update(s for s in di.successors if s in graph.insns
                            and graph.insns[s].insn.mnem not in _WIDTH_FREE_RETURNS)
 
+    # MVN/MVP can yield mid-transfer at their own PC on a deadline; make each
+    # MVN/MVP a block leader so aot-resume can re-enter it without an interpreter.
+    for key, di in graph.insns.items():
+        if di.insn.mnem in ('MVN', 'MVP'):
+            leaders.add(key)
+
     return leaders
 
 

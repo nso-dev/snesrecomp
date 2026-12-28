@@ -717,8 +717,6 @@ def emit_function(rom: bytes, bank: int, start: int,
             f"  extern bool {upload_helper}(CpuState *cpu);",
             f"  g_last_recomp_func = \"{variant_name}\";",
             f"  RecompStackPush(\"{variant_name}\");",
-            f"  cpu_dbg_funcname(\"{variant_name}\");",
-            f"  cpu_trace_func_entry(cpu, 0x{pc24:06X}, \"{variant_name}\");",
             "  uint16 _entry_s = cpu->S;",
             "  uint8 _hrv = cpu->host_return_valid;",
             "  if (cpu_take_tailcall_return_context(&_entry_s, &_hrv)) {",
@@ -731,7 +729,6 @@ def emit_function(rom: bytes, bank: int, start: int,
             "    _host_return_pc24 = ((uint32)cpu->PB << 16) |",
             "        (uint16)((((_host_rpch << 8) | _host_rpcl) + 1u) & 0xFFFFu);",
             "  }",
-            f"  cpu_trace_block(cpu, 0x{pc24:06X});",
             "  WatchdogCheck();",
             f"  if (!{upload_helper}(cpu)) {{",
             f"    fprintf(stderr, \"[apu] {base_func_name} HLE upload failed\\n\");",
@@ -785,9 +782,6 @@ def emit_function(rom: bytes, bank: int, start: int,
             f"  g_last_recomp_func = \"{variant_name}\";",
             f"  RecompStackPush(\"{variant_name}\");",
             "  cpu_take_tailcall_return_context(NULL, NULL);",
-            f"  cpu_dbg_funcname(\"{variant_name}\");",
-            f"  cpu_trace_func_entry(cpu, 0x{pc24:06X}, \"{variant_name}\");",
-            f"  cpu_trace_block(cpu, 0x{pc24:06X});",
             "  WatchdogCheck();",
             f"  RecompReturn _r = {c_helper}(cpu);",
             "  RecompStackPop();",
@@ -869,7 +863,7 @@ def emit_function(rom: bytes, bank: int, start: int,
         'BCC', 'BCS', 'BEQ', 'BNE', 'BMI', 'BPL', 'BVC', 'BVS',
     }
     has_lle_memory_poll = False
-    for poll_key, poll_blk in cfg.blocks.items():
+    for poll_key, poll_blk in (() if aot_resume else cfg.blocks.items()):
         if poll_key not in poll_blk.successors or not poll_blk.insns:
             continue
         poll_insns = [di.insn for di in poll_blk.insns]
@@ -1048,7 +1042,7 @@ def emit_function(rom: bytes, bank: int, start: int,
                     f"extern RecompReturn {callee}(CpuState *cpu); ")
         return (
             f"{prefix}{{ {declaration}cpu->host_return_valid = _hrv; "
-            f"cpu_tailcall_inherit_return_context(_entry_s, _hrv); "
+            f"cpu_tailcall_inherit_return_context(_entry_s, _hrv); cpu_tailcall_set_host_return_pc24(_host_return_pc24); "
             f"RecompReturn _tc = {call_expr}; "
             f"RecompStackPop(); return _tc; }}  {comment}"
         )
@@ -2144,11 +2138,37 @@ def emit_function(rom: bytes, bank: int, start: int,
                             # runtime, runs the real target (with any PEA'd
                             # return), and unwinds to _entry_s. Bail -> the
                             # stack-safe abandon, never worse. docs/MULTI_TIER.md
-                            lines.append(
-                                f"return interp_tier_dispatch_balanced(cpu, "
-                                f"{_transfer_target_expr(site_pc24, False)}, 0x{site_pc24:06x}u, "
-                                f"_entry_s, _hrv, true); "
-                                f"/* unresolved IndirectGoto -> interpreter tier */")
+                            if insn is not None and insn.opcode in (0x6C, 0x7C, 0xDC):
+                                ptr = insn.operand & 0xFFFF
+                                if insn.opcode == 0x6C:
+                                    lines.append(
+                                        f"{{ uint16 _lo = cpu_read8(cpu, 0x00, 0x{ptr:04x}u); "
+                                        f"uint16 _hi = cpu_read8(cpu, 0x00, 0x{(ptr + 1) & 0xFFFF:04x}u); "
+                                        f"uint32 _ind_t = ((uint32)cpu->PB << 16) | ((_hi << 8) | _lo); "
+                                        f"RecompReturn _tc = interp_tier_dispatch_tail(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, _hrv); "
+                                        f"RecompStackPop(); return _tc; }}")
+                                elif insn.opcode == 0x7C:
+                                    lines.append(
+                                        f"{{ uint16 _ea = (uint16)(0x{ptr:04x}u + (cpu->x_flag ? (cpu->X & 0xFFu) : cpu->X)); "
+                                        f"uint16 _lo = cpu_read8(cpu, cpu->PB, _ea); "
+                                        f"uint16 _hi = cpu_read8(cpu, cpu->PB, (uint16)(_ea + 1u)); "
+                                        f"uint32 _ind_t = ((uint32)cpu->PB << 16) | ((_hi << 8) | _lo); "
+                                        f"RecompReturn _tc = interp_tier_dispatch_tail(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, _hrv); "
+                                        f"RecompStackPop(); return _tc; }}")
+                                else:
+                                    lines.append(
+                                        f"{{ uint16 _lo = cpu_read8(cpu, 0x00, 0x{ptr:04x}u); "
+                                        f"uint16 _hi = cpu_read8(cpu, 0x00, 0x{(ptr + 1) & 0xFFFF:04x}u); "
+                                        f"uint8 _bk = cpu_read8(cpu, 0x00, 0x{(ptr + 2) & 0xFFFF:04x}u); "
+                                        f"uint32 _ind_t = ((uint32)_bk << 16) | ((_hi << 8) | _lo); "
+                                        f"RecompReturn _tc = interp_tier_dispatch_tail(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, _hrv); "
+                                        f"RecompStackPop(); return _tc; }}")
+                            else:
+                                lines.append(
+                                    f"return interp_tier_dispatch_balanced(cpu, "
+                                    f"{_transfer_target_expr(site_pc24, False)}, 0x{site_pc24:06x}u, "
+                                    f"_entry_s, _hrv, true); "
+                                    f"/* unresolved IndirectGoto */")
                         block_terminated = True
                 elif isinstance(op, (PushReg, PushEffectiveAddress)) and getattr(
                         di_insn, 'dispatch_entries', None):
@@ -2307,14 +2327,55 @@ def emit_function(rom: bytes, bank: int, start: int,
                 # Fall-through PC = block start + the bytes of every decoded
                 # instruction in it (Insn carries .length, not an address; the
                 # block's start address is key.pc).
-                fall_pc16 = (key.pc + sum(int(insn.length)
-                                          for insn, _ in pairs)) & 0xFFFF
-                fall_pc24 = ((bank & 0xFF) << 16) | fall_pc16
-                lines.append(
-                    f"return interp_tier_dispatch_balanced(cpu, {_transfer_target_expr(fall_pc24, False)}, "
-                    f"0x{fall_pc24:06x}u, _entry_s, _hrv, false); "
-                    f"/* truncated (no successor): interpret continuation, balanced */")
+                # Distinguish a PROVEN noreturn callee (empty exit set in
+                # callee_exit_mx_modes, e.g. a non-returning coroutine chainer
+                # followed by inline data bytes) from an unknown-exit truncation.
+                proven_noreturn = False
+                if pairs and callee_exit_mx_modes is not None:
+                    last_insn = pairs[-1][0]
+                    lm = getattr(last_insn, 'mnem', '')
+                    if lm == 'JSL' or (lm == 'JSR' and getattr(last_insn, 'length', 0) == 3):
+                        tp = (last_insn.operand & 0xFFFFFF) if lm == 'JSL' else (((bank & 0xFF) << 16) | (last_insn.operand & 0xFFFF))
+                        pm = getattr(last_insn, 'm_flag', key.m) & 1
+                        px = getattr(last_insn, 'x_flag', key.x) & 1
+                        mset = callee_exit_mx_modes.get((tp, pm, px))
+                        if mset is None:
+                            mset = callee_exit_mx_modes.get((tp ^ 0x800000, pm, px))
+                        if mset is not None and len(mset) == 0:
+                            proven_noreturn = True
+                if proven_noreturn:
+                    lines.append("return RECOMP_RETURN_NORMAL; /* proven noreturn callee */")
+                else:
+                    fall_pc16 = (key.pc + sum(int(insn.length)
+                                              for insn, _ in pairs)) & 0xFFFF
+                    fall_pc24 = ((bank & 0xFF) << 16) | fall_pc16
+                    site_trunc = ((bank & 0xFF) << 16) | (key.pc & 0xFFFF)
+                    lines.append(
+                        f"return interp_tier_dispatch_balanced(cpu, {_transfer_target_expr(fall_pc24, False)}, "
+                        f"0x{site_trunc:06x}u, _entry_s, _hrv, false); "
+                        f"/* truncated (no successor): dispatch continuation */")
         block_lines[key] = lines
+
+    # Interrupt returns (RTI) can land on any instruction boundary, not only
+    # on block leaders. Give every later instruction of a block its own
+    # resume label so a mid-block PC can be resumed natively.
+    mid_resume: Dict[object, List[Tuple[int, str]]] = {}
+    if aot_resume:
+        taken = {_label_for(k) for k in block_order}
+        for key in block_order:
+            lines = block_lines[key]
+            for insn, _ops in block_per_insn_ir.get(key, [])[1:]:
+                pc16 = insn.addr & 0xFFFF
+                label = f"L_{pc16:04X}_M{key.m}X{key.x}"
+                if label in taken:
+                    continue
+                needle = f"cpu_aot_fetch(cpu, 0x{pc16:04X}u,"
+                idx = next((j for j, ln in enumerate(lines) if needle in ln), None)
+                if idx is None:
+                    continue
+                lines.insert(idx, f"{label}: ;")
+                taken.add(label)
+                mid_resume.setdefault(key, []).append((pc16, label))
 
     # Compose the function source with labels per block.
     src: List[str] = []
@@ -2324,10 +2385,8 @@ def emit_function(rom: bytes, bank: int, start: int,
     src.append(f'  extern const char *g_last_recomp_func;')
     src.append(f'  g_last_recomp_func = "{func_name}";')
     src.append(f'  RecompStackPush("{func_name}");')
-    src.append(f'  cpu_dbg_funcname("{func_name}");')
     # Trace ring: function entry (carries name hash) — first entry per call.
     fn_entry_pc = (bank << 16) | (start & 0xFFFF)
-    src.append(f'  cpu_trace_func_entry(cpu, 0x{fn_entry_pc:06X}, "{func_name}");')
     # A profile-promoted AOT call tree can stay native across enough guest
     # calls to cross an event-driven host's frame deadline. Yield before
     # entering the next architectural callee so the owning interpreter can
@@ -2383,8 +2442,10 @@ def emit_function(rom: bytes, bank: int, start: int,
     # cpu->host_return_valid right before each invoke (direct call -> 1;
     # tail JMP/JML -> propagate the caller's _hrv; dispatch -> 0).
     src.append(f'  uint8 _hrv = cpu->host_return_valid;')
+    src.append(f'  uint32 _host_return_pc24 = 0xFFFFFFFFu;')
     src.append(f'  if (cpu_take_tailcall_return_context(&_entry_s, &_hrv)) {{')
     src.append(f'    cpu->host_return_valid = _hrv;')
+    src.append(f'    _host_return_pc24 = cpu_take_tailcall_host_return_pc24();')
     src.append(f'  }}')
     # Compiled resume: a frame suspended at a deadline comes back through this
     # prologue with its own entry S and return contract, then jumps to the
@@ -2392,7 +2453,7 @@ def emit_function(rom: bytes, bank: int, start: int,
     # Not for variants that yield to the LLE scheduler at entry: they would
     # yield before taking the resume. Interrupt handlers resume too: under the
     # scheduler their RTI goes on at the popped PC (interp_bridge_aot_rti).
-    resume = aot_resume and region_paced and not has_lle_memory_poll
+    resume = aot_resume and not has_lle_memory_poll
     if resume:
         src.append(f'  const uint32 _aot_resume = cpu_take_aot_resume(&_entry_s, &_hrv);')
     # Debug bisection guard (codegen-flag gated): after the prologue has
@@ -2406,7 +2467,6 @@ def emit_function(rom: bytes, bank: int, start: int,
             f'  if (rtl_aot_node_denied(0x{fn_entry_pc:06X}u)) {{ '
             f'RecompStackPop(); return interp_tier_dispatch_balanced('
             f'cpu, {_transfer_target_expr(fn_entry_pc, False)}, 0x{fn_entry_pc:06X}u, _entry_s, _hrv, false); }}')
-    src.append(f'  uint32 _host_return_pc24 = 0xFFFFFFFFu;')
     if region_paced:
         # The prologue samples the paired return frame (_entry_s + 1 up to
         # + _hrv) with plain, unpaced reads: fall back only when those bytes
@@ -2421,7 +2481,7 @@ def emit_function(rom: bytes, bank: int, start: int,
             src.append('    if (_aot_resume) return interp_tier_dispatch_tail(cpu, _aot_resume, _aot_resume, _entry_s, _hrv);')
         src.append(f'    return interp_tier_dispatch_tail(cpu, {_transfer_target_expr(fn_entry_pc, False)}, '
                    f'0x{fn_entry_pc:06X}u, _entry_s, _hrv); }} /* native-mode pacing only */')
-    src.append(f'  if (_hrv == 2 || _hrv == 3) {{')
+    src.append(f'  if (_host_return_pc24 == 0xFFFFFFFFu && (_hrv == 2 || _hrv == 3)) {{')
     # Preserve the latch around host return-PC sampling. cpu_read8 retains its
     # mapped read semantics; architectural RTS/RTL reads still latch normally.
     src.append(f'    uint8 _host_entry_bus = cpu->open_bus;')
@@ -2469,6 +2529,9 @@ def emit_function(rom: bytes, bank: int, start: int,
             pc16 = key.pc & 0xFFFF
             src.append(f'      case 0x{(pc16 << 2) | (key.m << 1) | key.x:X}u: goto {_label_for(key)};'
                        f'  /* aot-resume ${(bank << 16) | pc16:06X} m{key.m}x{key.x} */')
+            for mid_pc16, mid_label in mid_resume.get(key, []):
+                src.append(f'      case 0x{(mid_pc16 << 2) | (key.m << 1) | key.x:X}u: goto {mid_label};'
+                           f'  /* aot-resume ${(bank << 16) | mid_pc16:06X} m{key.m}x{key.x} */')
         src.append('      default: cpu_aot_resume_miss(cpu, ((_aot_resume & 0xFFFFu) << 2) | '
                    '((cpu->m_flag & 1u) << 1) | (cpu->x_flag & 1u));')
         src.append('    }')
@@ -2489,7 +2552,6 @@ def emit_function(rom: bytes, bank: int, start: int,
         src.append(f"  {_label_for(key)}:")
         # Trace block entry — gives us the SNES PC chain in the trace ring.
         block_pc24 = (bank << 16) | (key.pc & 0xFFFF)
-        src.append(f'    cpu_trace_block(cpu, 0x{block_pc24:06X});')
         # Watchdog: per-block heartbeat so tight inner loops trip the 5s
         # frame timeout instead of freezing the runtime indefinitely.
         # Cheap (counter bump + branch); v1 emitted at loop headers, v2
@@ -2586,6 +2648,8 @@ def emit_function(rom: bytes, bank: int, start: int,
             src.append('    ' + _fetch_latch(rom, _insn))
             # Compiled from here on: reported as the interpreter reports each
             # instruction (the bridge's PC hook).
+            src.append(f'    cpu_aot_insn_begin(cpu, 0x{block_pc24 & 0xFFFF:04X}u);')
+        if aot_resume and not region_paced:
             src.append(f'    cpu_aot_insn_begin(cpu, 0x{block_pc24 & 0xFFFF:04X}u);')
         if _cyc_const:
             src.append(f'    cpu->cycles += {_cyc_const};')

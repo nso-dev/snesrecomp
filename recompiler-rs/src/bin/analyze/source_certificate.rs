@@ -211,6 +211,74 @@ pub(super) fn certify(
         let replay = catch_unwind(AssertUnwindSafe(|| {
             decode_function(rom, bank, pc, key.m, key.x, end, &env)
         }));
+        // Mirror the discovery's local bootstrap for a directly
+        // self-recursive function (see analyze.rs): its stored graph is the
+        // candidate decoded with its own exit fact overlaid.
+        let replay = replay.map(|graph| {
+            let self_keys: HashSet<(u32, u8, u8)> = [
+                Some((key.pc24, key.m, key.x)),
+                mirror_pc24(mapping, key.pc24).map(|pc24| (pc24, key.m, key.x)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if graph.unknown_callee_exit_sites.is_empty()
+                || !graph
+                    .unknown_callee_exit_sites
+                    .iter()
+                    .all(|&(_, target, m, x)| self_keys.contains(&(target, m, x)))
+            {
+                return graph;
+            }
+            let mut graph = graph;
+            let mut overlay_exact = exact.clone();
+            let mut overlay_sets = sets.clone();
+            let mut previous: Option<Vec<(u8, u8)>> = None;
+            for _ in 0..6 {
+                let Some(mut modes) = analyze_function_exit_mx_modes_with_sets(
+                    &graph,
+                    Some(&overlay_exact),
+                    Some(&overlay_sets),
+                ) else {
+                    break;
+                };
+                modes.sort();
+                modes.dedup();
+                if previous.as_ref() == Some(&modes) {
+                    break;
+                }
+                previous = Some(modes.clone());
+                for self_key in &self_keys {
+                    overlay_exact.remove(self_key);
+                    overlay_sets.remove(self_key);
+                    if modes.len() == 1 {
+                        overlay_exact.insert(*self_key, modes[0]);
+                    } else {
+                        overlay_sets.insert(*self_key, modes.clone());
+                    }
+                }
+                let self_env = DecodeEnv {
+                    callee_exit_mx: Some(&overlay_exact),
+                    callee_exit_mx_modes: Some(&overlay_sets),
+                    ..env.clone()
+                };
+                let candidate = catch_unwind(AssertUnwindSafe(|| {
+                    decode_function(rom, bank, pc, key.m, key.x, end, &self_env)
+                }));
+                let Ok(candidate) = candidate else {
+                    break;
+                };
+                if candidate
+                    .unknown_callee_exit_sites
+                    .iter()
+                    .any(|&(_, target, m, x)| !self_keys.contains(&(target, m, x)))
+                {
+                    break;
+                }
+                graph = candidate;
+            }
+            graph
+        });
         match replay {
             Err(_) => row
                 .reasons

@@ -1627,7 +1627,7 @@ def _emit_indirect_dispatch(insn) -> List[str]:
                     "      switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {")
                 lines += variant_dispatch_case_lines(
                     tgt_addr, base_name, indent="        ",
-                    pre_call=["cpu_tailcall_inherit_return_context(_entry_s, _hrv);"],
+                    pre_call=["cpu_tailcall_inherit_return_context(_entry_s, _hrv); cpu_tailcall_set_host_return_pc24(_host_return_pc24);"],
                     lle_fallback=(
                         f"interp_tier_dispatch_tail(cpu, "
                         f"{_transfer_target_expr(tgt_addr, False)}, "
@@ -1763,7 +1763,7 @@ def _emit_indirect_dispatch(insn) -> List[str]:
                 # Hand that unchanged context to the selected state target.
                 # Deriving a new baseline from the post-PLA S leaks or consumes
                 # one outer frame per state transition.
-                _pre = (["cpu_tailcall_inherit_return_context(_entry_s, _hrv);"]
+                _pre = (["cpu_tailcall_inherit_return_context(_entry_s, _hrv); cpu_tailcall_set_host_return_pc24(_host_return_pc24);"]
                         if not (is_jsr or is_call) else None)
                 # LLE-fallback frame size must match the frame this site
                 # actually enters handlers with (== the hrv emitted above):
@@ -1979,7 +1979,7 @@ def _emit_indirect_dispatch(insn) -> List[str]:
                     if (not (is_jsr or is_call)
                             and stmt.endswith(f"{name}(cpu);")):
                         lines.append(
-                            "      cpu_tailcall_inherit_return_context(_entry_s, _hrv);")
+                            "      cpu_tailcall_inherit_return_context(_entry_s, _hrv); cpu_tailcall_set_host_return_pc24(_host_return_pc24);")
                     lines.append(f"      {stmt}")
             else:
                 lines.append(
@@ -2003,7 +2003,7 @@ def _emit_indirect_dispatch(insn) -> List[str]:
             # paired host call (fresh frame on cpu->S, hrv=2 set above) —
             # inheriting OUR baseline there would make the handler's RTS
             # misclassify its own balanced return.
-            _pre = (["cpu_tailcall_inherit_return_context(_entry_s, _hrv);"]
+            _pre = (["cpu_tailcall_inherit_return_context(_entry_s, _hrv); cpu_tailcall_set_host_return_pc24(_host_return_pc24);"]
                     if not (is_jsr or is_call) else None)
             # Same frame-size contract as the pointer-matched arm above:
             # 2 only for a real JSR (abs,X) push; call_frame_size for the
@@ -2384,7 +2384,7 @@ def _emit_call(op: Call) -> List[str]:
             f"interp_tier_dispatch_tail(cpu, {_transfer_target_expr(addr, op.long)}, "
             f"{call_trace_pc}, _entry_s, _hrv)",
             pre_call=[
-                "cpu_tailcall_inherit_return_context(_entry_s, _hrv);"
+                "cpu_tailcall_inherit_return_context(_entry_s, _hrv); cpu_tailcall_set_host_return_pc24(_host_return_pc24);"
             ])
         lines.extend([
             "  return _r;  /* terminal JSR transfers outer return ownership */",
@@ -2751,10 +2751,24 @@ def _emit_break(op: Break) -> List[str]:
         return ["/* software interrupt: missing source PC */"]
     site = op.source_pc24 & 0xFFFFFF
     kind = "COP" if op.cop else "BRK"
+    nat_vec = 0xFFE4 if op.cop else 0xFFE6
+    emu_vec = 0xFFF4 if op.cop else 0xFFFE
+    ret = (site + 2) & 0xFFFF
     return [
-        f"/* {kind}: execute exact software interrupt in authoritative LLE */",
-        f"return interp_tier_dispatch_tail(cpu, {_transfer_target_expr(site, False)}, "
-        f"0x{site:06x}u, _entry_s, _hrv);",
+        f"/* {kind}: pure-AOT software interrupt vector dispatch */",
+        "{ cpu_mirrors_to_p(cpu);",
+        "  if (!cpu->emulation) {",
+        "    cpu_write8(cpu, 0x00, cpu->S, cpu->PB); cpu->S = (uint16)(cpu->S - 1u);",
+        "  }",
+        f"  cpu_write8(cpu, 0x00, cpu->S, 0x{(ret >> 8) & 0xFF:02x}u); cpu->S = (uint16)(cpu->S - 1u);",
+        f"  cpu_write8(cpu, 0x00, cpu->S, 0x{ret & 0xFF:02x}u); cpu->S = (uint16)(cpu->S - 1u);",
+        "  cpu_write8(cpu, 0x00, cpu->S, (uint8)cpu->P); cpu->S = (uint16)(cpu->S - 1u);",
+        "  cpu->P = (uint8)((cpu->P | 0x04u) & ~0x08u);",
+        "  cpu->_flag_I = 1; cpu->_flag_D = 0;",
+        f"  uint16 _va = cpu->emulation ? 0x{emu_vec:04x}u : 0x{nat_vec:04x}u;",
+        "  uint32 _vt = (uint32)cpu_read8(cpu, 0x00, _va) | ((uint32)cpu_read8(cpu, 0x00, (uint16)(_va + 1u)) << 8);",
+        "  cpu->PB = 0x00;",
+        f"  return interp_tier_dispatch_tail(cpu, _vt, 0x{site:06x}u, _entry_s, _hrv); }}",
     ]
 
 

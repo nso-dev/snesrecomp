@@ -55,12 +55,20 @@ pub(super) fn recover(
     if chain.is_empty() {
         return None;
     }
-    let bound = chain
+    let has_table_load = chain
+        .iter()
+        .any(|i| i.mnem == "LDA" && matches!(i.mode, Mode::AbsX | Mode::AbsY | Mode::LongX));
+    let explicit_bound = chain
         .iter()
         .filter(|i| matches!(i.mnem, "LDX" | "LDY") && i.mode == Mode::Imm)
         .map(|i| i.operand)
-        .next_back()
-        .or(if site.x != 0 { Some(255) } else { None })?;
+        .next_back();
+    let (bound, stop_on_invalid) = match explicit_bound {
+        Some(b) => (b, false),
+        None if site.x != 0 => (255, false),
+        None if has_table_load => (127, true),
+        None => return None,
+    };
     if bound > 255 {
         return None;
     }
@@ -75,7 +83,10 @@ pub(super) fn recover(
             let amask = if i.m_flag != 0 { 255 } else { 65535 };
             let xmask = if i.x_flag != 0 { 255 } else { 65535 };
             match (name, i.mode) {
-                ("REP" | "SEP" | "NOP" | "PHP" | "PLP", _) => {}
+                ("REP" | "SEP" | "NOP" | "PHP" | "PLP" | "PHX" | "PLX" | "PHY" | "PLY", _) => {}
+                ("LDA", Mode::Dp | Mode::Abs | Mode::DpX | Mode::DpY) if regs[0].is_none() => {
+                    regs[0] = Some(seed & amask);
+                }
                 ("LDX" | "LDY", Mode::Imm) => {
                     regs[if name == "LDX" { 1 } else { 2 }] =
                         if v <= 255 { Some(seed) } else { None };
@@ -90,12 +101,14 @@ pub(super) fn recover(
                         bank
                     };
                     let address = address & 0xffff;
-                    let off = try_rom_offset(mapping, read_bank, address, reloc)?;
+                    let Some(off) = try_rom_offset(mapping, read_bank, address, reloc) else {
+                        if stop_on_invalid { break; } else { return None; }
+                    };
                     let size = if i.m_flag != 0 { 1 } else { 2 };
                     if !crate::source_reads::available(rom, off + size)
                         || address + size as u32 > 0x10000
                     {
-                        return None;
+                        if stop_on_invalid { break; } else { return None; }
                     }
                     regs[0] = Some(
                         crate::source_reads::byte(rom, off) as u32
@@ -161,11 +174,13 @@ pub(super) fn recover(
         if !long_pointer {
             target |= bank << 16;
         }
-        if target & 0xffff >= 0x8000
+        let target_ok = target & 0xffff >= 0x8000
             && !addr_in_data_regions(data, target >> 16, target & 0xffff)
-            && !dispatch_target_is_padding(rom, mapping, target >> 16, target & 0xffff, reloc)
-        {
+            && !dispatch_target_is_padding(rom, mapping, target >> 16, target & 0xffff, reloc);
+        if target_ok {
             targets.push(target);
+        } else if stop_on_invalid {
+            break;
         }
     }
     targets.sort_unstable();

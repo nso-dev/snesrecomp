@@ -101,3 +101,41 @@ def test_writer_removes_stale_bank_shape():
         assert names == ("bank00_v2.c",)
         assert changed == 3
         assert not list(out_dir.glob("bank00_part*_v2.c"))
+
+
+def test_hirom_bank_shards_low_and_high_halves_evenly():
+    source = '''/* generated */
+#include "cpu_state.h"
+
+/* Forward declarations for in-bank entries. */
+RecompReturn bank_C0_0200_M1X1(CpuState *cpu);
+RecompReturn bank_C0_0900_M1X1(CpuState *cpu);
+RecompReturn bank_C0_8100_M1X1(CpuState *cpu);
+
+RecompReturn bank_C0_0200_M1X1(CpuState *cpu) {
+  return RECOMP_RETURN_NORMAL;
+}
+
+RecompReturn bank_C0_0900_M1X1(CpuState *cpu) {
+  return RECOMP_RETURN_NORMAL;
+}
+
+RecompReturn bank_C0_8100_M1X1(CpuState *cpu) {
+  return RECOMP_RETURN_NORMAL;
+}
+'''
+    pcs = {
+        "bank_C0_0200": 0x0200,
+        "bank_C0_0900": 0x0900,
+        "bank_C0_8100": 0x8100,
+    }
+    parts = split_bank_translation_units(
+        source, 0xC0, pcs, threshold_bytes=0, pc_span=0x800)
+    assert set(parts) == {
+        "bankc0_part00_v2.c",
+        "bankc0_part01_v2.c",
+        "bankc0_part10_v2.c",
+    }
+    assert "entry PCs $0000-$07FF." in parts["bankc0_part00_v2.c"]
+    assert "entry PCs $0800-$0FFF." in parts["bankc0_part01_v2.c"]
+    assert "entry PCs $8000-$87FF." in parts["bankc0_part10_v2.c"]

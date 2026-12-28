@@ -81,6 +81,10 @@ def set_nz(src_expr: str, width: int) -> List[str]:
     in 44c96a7. Always updating cpu->P here keeps the packed/mirror
     pair coherent without relying on the next REP/SEP to flush it.
     """
+    if width == 1:
+        return [f"cpu_set_nz8(cpu, (uint32)({src_expr}));"]
+    if width == 2:
+        return [f"cpu_set_nz16(cpu, (uint32)({src_expr}));"]
     sign = sign_bit(width)
     return [
         f"cpu->_flag_Z = (({src_expr}) == 0) ? 1 : 0;",

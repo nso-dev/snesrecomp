@@ -232,7 +232,7 @@ def main() -> int:
              "a funcs.h beside the cfg files; default: no prefix")
     parser.add_argument("--region-paced", action="store_true",
                         help="opt in to conservative native-mode per-access region timing (requires --instruction-blocks)")
-    parser.add_argument("--aot-resume", action="store_true",
+    parser.add_argument("--aot-resume", action=argparse.BooleanOptionalAction, default=True,
                         help="every compiled instruction is also an entry, so code a deadline stopped in "
                              "goes on compiled (requires --region-paced)")
     parser.add_argument("--no-host-root-scan", action="store_true")
@@ -266,20 +266,23 @@ def main() -> int:
              "linker noise long after generation reported success; turn it "
              "off only to inspect a known-broken tree")
     parser.add_argument(
-        "--bank-shard-threshold-kib", type=int, default=4096,
+        "--source-reads", action="store_true", default=False,
+        help="emit source_reads.json and source_reads_v2.c proof metadata "
+             "(disabled by default; unused at runtime in NSO)")
+    parser.add_argument(
+        "--bank-shard-threshold-kib", type=int, default=512,
         help="shard generated banks at or above this source size into "
-             "stable translation units (default: 4096 KiB; 0 shards every "
+             "stable translation units (default: 512 KiB; 0 shards every "
              "non-empty bank)")
     parser.add_argument(
         "--bank-shard-pc-span", type=lambda value: int(value, 0),
-        default=0x0800,
-        help="entry-PC range per bank translation unit (default: 0x800; "
+        default=0x0400,
+        help="entry-PC range per bank translation unit (default: 0x400; "
              "0 disables sharding)")
     args = parser.parse_args()
     if args.region_paced and not args.instruction_blocks:
         parser.error("--region-paced requires --instruction-blocks")
-    if args.aot_resume and not args.region_paced:
-        parser.error("--aot-resume requires --region-paced")
+    # aot_resume works on basic-block leaders (including MVN/MVP yields) as well as --instruction-blocks.
     if args.analysis_backend == "python":
         parser.error("the Python analyzer was retired; the native analyzer "
                      "is the only one (drop --analysis-backend python)")
@@ -458,7 +461,7 @@ def _generate(args, parser, cfg_dir, *, symbol_roots=()):
             executable=native_path,
             max_insns=args.max_insns,
             max_nodes=args.max_nodes,
-            collect_source_reads=True)
+            collect_source_reads=args.source_reads)
     except (OSError, RuntimeError, ValueError) as exc:
         parser.error(f"native analysis failed: {exc}")
     if native_output:

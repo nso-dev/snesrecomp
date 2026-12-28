@@ -461,6 +461,7 @@ struct Auth {
     popped_call_frame: bool,
     targets: Vec<u32>,
     local_goto: bool,
+    autorecovered: bool,
 }
 
 fn is_long_dispatch(insn: &Insn, table_bases: &[u32]) -> bool {
@@ -801,6 +802,51 @@ fn resolve_indirect_dispatch_targets(
 // ── Successor labelling ───────────────────────────────────────────────────
 
 /// Return the hardware RTS destination for `PEA <ret-1>; JMP (ptr)`.
+const PEA_STACK_OPS: &[u8] = &[
+    0x48, 0x68, 0xDA, 0xFA, 0x5A, 0x7A, 0x8B, 0xAB, 0x0B, 0x2B, 0x4B, 0x08, 0x28, 0xF4,
+    0xD4, 0x62, 0x20, 0x22, 0xFC, 0x60, 0x6B, 0x40, 0x00, 0x02,
+];
+
+fn auto_pea_ptrcall_return(
+    rom: &[u8],
+    mapping: RomMapping,
+    bank: u32,
+    pc: u32,
+    m: u8,
+    x: u8,
+    reloc: &[RelocRegion],
+) -> Option<u32> {
+    for back in 3u32..33 {
+        let pea_pc = pc.wrapping_sub(back) & 0xFFFF;
+        let Some(off) = try_rom_offset(mapping, bank, pea_pc, reloc) else { continue };
+        if off + 2 >= rom.len() || crate::source_reads::byte(rom, off) != 0xF4 {
+            continue;
+        }
+        let operand = crate::source_reads::byte(rom, off + 1) as u32
+            | ((crate::source_reads::byte(rom, off + 2) as u32) << 8);
+        let mut cur = (pea_pc + 3) & 0xFFFF;
+        let mut ok = true;
+        while cur != pc {
+            let Some(o) = try_rom_offset(mapping, bank, cur, reloc) else { ok = false; break };
+            let Some(ins) = decode_insn(rom, o, cur, bank, m, x) else { ok = false; break };
+            if ins.length == 0 || PEA_STACK_OPS.contains(&crate::source_reads::byte(rom, o)) {
+                ok = false;
+                break;
+            }
+            let nxt = (cur + ins.length as u32) & 0xFFFF;
+            if nxt.wrapping_sub(pea_pc) & 0xFFFF > pc.wrapping_sub(pea_pc) & 0xFFFF {
+                ok = false;
+                break;
+            }
+            cur = nxt;
+        }
+        if ok {
+            return Some((operand + 1) & 0xFFFF);
+        }
+    }
+    None
+}
+
 fn pea_ptrcall_return_pc(
     rom: &[u8],
     mapping: RomMapping,
@@ -1347,6 +1393,7 @@ pub fn decode_function(
                         popped_call_frame: s.popped_call_frame,
                         targets: s.targets.clone(),
                         local_goto: false,
+                        autorecovered: false,
                     });
             if auth.is_none() && insn.mode == Mode::IndirX {
                 if let Some(entries) = autorecover_indirect_xtable(
@@ -1371,6 +1418,7 @@ pub fn decode_function(
                         // count would turn raw $0000 into bank:$0000.
                         targets: entries,
                         local_goto: false,
+                        autorecovered: true,
                     });
                 }
             }
@@ -1400,6 +1448,7 @@ pub fn decode_function(
                             popped_call_frame: false,
                             targets,
                             local_goto: false,
+                            autorecovered: true,
                         });
                     }
                 }
@@ -1442,6 +1491,7 @@ pub fn decode_function(
                             popped_call_frame: false,
                             targets: vec![],
                             local_goto: false,
+                            autorecovered: true,
                         });
                     }
                 }
@@ -1470,10 +1520,24 @@ pub fn decode_function(
                         popped_call_frame: false,
                         targets: entries,
                         local_goto: true,
+                        autorecovered: true,
                     });
                 }
             }
-            if let Some(auth) = auth {
+            if let Some(mut auth) = auth {
+                if insn.mode == Mode::IndirX
+                    && !auth.ptr_call
+                    && !auth.local_goto
+                    && !env.indirect_dispatch.is_some_and(|m| m.contains_key(&site_pc24))
+                {
+                    if let Some(pea_ret) = auto_pea_ptrcall_return(
+                        rom, mapping, bank, pc, key.m, key.x, reloc,
+                    ) {
+                        auth.ptr_call = true;
+                        auth.return_pc = Some(pea_ret);
+                        auth.frame_size = Some(2);
+                    }
+                }
                 if let Some(entries) = resolve_indirect_dispatch_targets(
                     rom,
                     mapping,
@@ -1521,7 +1585,13 @@ pub fn decode_function(
                     let mut extra_succs: Vec<(DecodeKey, &'static str)> = Vec::new();
                     // Ptrcall handlers are separate call demands. Importing
                     // their RTSes contaminates this routine's exit widths.
-                    if !auth.ptr_call {
+                    // Auto-recovered non-local dispatches likewise demand
+                    // their targets as separate analyzed entries instead of
+                    // inlining every handler into one giant graph. Explicit
+                    // cfg dispatches and local-goto runways keep local edges.
+                    let split_autorecovered =
+                        auth.autorecovered && !auth.local_goto;
+                    if !auth.ptr_call && !split_autorecovered {
                         for &e in &entries {
                             if e == 0 {
                                 continue;
@@ -1580,6 +1650,15 @@ pub fn decode_function(
                                     graph.unknown_callee_exit_sites.push(item);
                                 }
                             }
+                            extra_succs.push((
+                                DecodeKey::with_stack(
+                                    addr24(bank, next_pc),
+                                    site_m,
+                                    site_x,
+                                    key.p_stack.clone(),
+                                ),
+                                "fall",
+                            ));
                         } else {
                             if !missing_targets.is_empty() || return_modes.is_empty() {
                                 return_modes.insert((site_m, site_x));
@@ -1781,6 +1860,7 @@ pub fn decode_function(
                     popped_call_frame: s.popped_call_frame,
                     targets: s.targets.clone(),
                     local_goto: false,
+                    autorecovered: false,
                 });
             if ud_auth.is_none() {
                 if let Some(entries) = autorecover_indirect_xtable(
@@ -1805,6 +1885,7 @@ pub fn decode_function(
                         // count would turn raw $0000 into bank:$0000.
                         targets: entries,
                         local_goto: false,
+                        autorecovered: true,
                     });
                 }
             }
@@ -3233,6 +3314,7 @@ pub fn detect_inline_arg_bytes_with_barrier(
     let mut x_pulled = false;
     let mut x_pulled_size = 0u8;
     let mut x_added = 0u32;
+    let mut call_return: Option<u32> = None;
 
     for _ in 0..96 {
         // cfg `mod_hook` / `mod_hook_target` past the entry: a host callback
@@ -3247,6 +3329,13 @@ pub fn detect_inline_arg_bytes_with_barrier(
             return None;
         }
         let ins = decode_insn(rom, offset, pc, bank, m, x)?;
+        if ins.mnem == "RTS" {
+            if let Some(ret_pc) = call_return.take() {
+                pc = ret_pc;
+                continue;
+            }
+            return None;
+        }
         if is_terminator(ins.mnem) {
             return None;
         }
@@ -3279,7 +3368,7 @@ pub fn detect_inline_arg_bytes_with_barrier(
                         x_added = 0;
                     }
                 }
-                if ins.operand & 0x01 != 0 && (a_slot.is_some() || a_pulled) {
+                if ins.operand & 0x01 != 0 {
                     a_carry = Some(0);
                 }
                 if ins.operand & 0x08 != 0 {
@@ -3313,7 +3402,7 @@ pub fn detect_inline_arg_bytes_with_barrier(
                         x_added = 0;
                     }
                 }
-                if ins.operand & 0x01 != 0 && (a_slot.is_some() || a_pulled) {
+                if ins.operand & 0x01 != 0 {
                     a_carry = Some(1);
                 }
                 if ins.operand & 0x08 != 0 {
@@ -3356,7 +3445,14 @@ pub fn detect_inline_arg_bytes_with_barrier(
                 a_pulled = tracked && y_pulled;
                 a_pulled_size = if a_pulled { y_pulled_size } else { 0 };
                 a_added = if tracked { y_added } else { 0 };
-                a_carry = None;
+            }
+            "TXA" => {
+                let tracked = m == x && x_pulled;
+                a_slot = None;
+                a_slot_size = 0;
+                a_pulled = tracked;
+                a_pulled_size = if tracked { x_pulled_size } else { 0 };
+                a_added = if tracked { x_added } else { 0 };
             }
             "CLC" => {
                 if a_slot.is_some() || a_pulled {
@@ -3528,6 +3624,13 @@ pub fn detect_inline_arg_bytes_with_barrier(
                 pc = ins.operand & 0xFFFF;
                 continue;
             }
+            "JSR" if ins.opcode == 0x20 && call_return.is_none()
+                && (x_pulled || y_pulled || a_pulled) =>
+            {
+                call_return = Some((pc + u32::from(ins.length)) & 0xFFFF);
+                pc = ins.operand & 0xFFFF;
+                continue;
+            }
             "TXS" | "TCS" | "XCE" => return None,
             _ if breaks_carrier_flow(ins.opcode) => {
                 a_slot = None;
@@ -3572,7 +3675,9 @@ pub fn detect_inline_arg_bytes_with_barrier(
                 a_pulled = false;
                 a_pulled_size = 0;
                 a_added = 0;
-                a_carry = None;
+                if ins.mnem != "LDA" {
+                    a_carry = None;
+                }
                 if mutates_y(ins.opcode) {
                     y_slot = None;
                     y_slot_size = 0;
@@ -4640,6 +4745,76 @@ mod tests {
         let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &env);
         assert!(graph.get(&k(0x8002)).is_some());
         assert!(graph.get(&k(0x8004)).is_some());
+    }
+
+    #[test]
+    fn auto_recovered_indexed_jmp_demands_handlers_without_inlining() {
+        let rom = lorom_bank0(&[
+            (0x8000, &[0x7C, 0x00, 0x81]),
+            (0x8100, &[0x00, 0x90, 0x00, 0x91]),
+            (0x9000, &[0x60]),
+            (0x9100, &[0x60]),
+        ]);
+        let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &DecodeEnv::default());
+        assert_eq!(graph.len(), 1);
+        let jump = graph.get(&k(0x8000)).unwrap();
+        assert_eq!(jump.insn.dispatch_entries, Some(vec![0x009000, 0x009100]));
+        assert!(!jump.insn.dispatch_local_goto);
+        assert!(!jump.insn.dispatch_call);
+        assert!(jump.successors.is_empty());
+        assert!(graph.unresolved_indirects.is_empty());
+    }
+
+    #[test]
+    fn explicit_indexed_jmp_keeps_cfg_targets_as_local_edges() {
+        let rom = lorom_bank0(&[
+            (0x8000, &[0x7C, 0x00, 0x81]),
+            (0x8100, &[0x00, 0x90, 0x00, 0x91]),
+            (0x9000, &[0x60]),
+            (0x9100, &[0x60]),
+        ]);
+        let dispatch = HashMap::from([(
+            0x008000,
+            IndirectDispatchSite {
+                count: 2,
+                idx_reg: 'X',
+                table_bases: vec![],
+                ptr_call: false,
+                return_pc: None,
+                frame_size: None,
+                pointer_match: false,
+                popped_call_frame: false,
+                rts_stack: false,
+                targets: vec![0x9000, 0x9100],
+            },
+        )]);
+        let env = DecodeEnv {
+            indirect_dispatch: Some(&dispatch),
+            ..DecodeEnv::default()
+        };
+        let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &env);
+        let jump = graph.get(&k(0x8000)).unwrap();
+        assert_eq!(jump.insn.dispatch_entries, Some(vec![0x009000, 0x009100]));
+        assert_eq!(jump.successors, vec![k(0x9000), k(0x9100)]);
+        assert!(graph.get(&k(0x9000)).is_some());
+        assert!(graph.get(&k(0x9100)).is_some());
+    }
+
+    #[test]
+    fn auto_recovered_pea_indexed_ptrcall_keeps_continuation() {
+        let rom = lorom_bank0(&[
+            (0x8000, &[0xF4, 0x09, 0x80, 0x7C, 0x00, 0x81]),
+            (0x8008, &[0xE6, 0x20, 0x60]),
+            (0x8100, &[0x00, 0x90]),
+            (0x9000, &[0x60]),
+        ]);
+        let graph = decode_function(&rom, 0, 0x8000, 1, 1, None, &DecodeEnv::default());
+        let jump = graph.get(&k(0x8003)).unwrap();
+        assert_eq!(jump.insn.dispatch_entries, Some(vec![0x009000]));
+        assert!(jump.insn.dispatch_call);
+        assert_eq!(jump.successors, vec![k(0x800A)]);
+        assert!(graph.get(&k(0x800A)).is_some());
+        assert!(graph.get(&k(0x9000)).is_none());
     }
 
     #[test]

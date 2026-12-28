@@ -347,5 +347,7 @@ def _default_file_header(bank: int) -> str:
 #include "cpu_state.h"
 #include "cpu_trace.h"
 #include "common_cpu_infra.h"
+#if defined(__has_include) && __has_include("funcs.h")
 #include "funcs.h"
+#endif
 """

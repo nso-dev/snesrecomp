@@ -42,7 +42,7 @@ if str(_RECOMPILER_DIR) not in sys.path:
     sys.path.insert(0, str(_RECOMPILER_DIR))
 
 from snes65816 import (  # noqa: E402
-    decode_insn, lorom_offset, rom_bank_mirror, is_materialized_rom_address, Insn,
+    decode_insn, lorom_offset, rom_bank_mirror, is_materialized_rom_address, is_rom_address, Insn,
     get_rom_mapping,
     ABS, INDIR, INDIR_X, LONG, IMM,
 )
@@ -263,11 +263,12 @@ def _autorecover_indirect_xtable(rom: bytes, bank: int, insn,
             tbl_pc += entry_size
             continue
         nulls_in_a_row = 0
-        if addr16 < 0x8000:
+        # Targets below $8000 are not code on LoROM, but HiROM banks
+        # $40-$7D/$C0-$FF map ROM across the whole bank (Yu Yu Hakusho
+        # Final dispatches JMP ($00E4,X) in $C0 to handlers at $C0:01xx).
+        if not is_rom_address(eb, addr16):
             break
         if entry_size == 3 and (eb < 0x00 or eb > 0xFF):  # defensive
-            break
-        if entry_size == 3 and addr16 < 0x8000:
             break
         if _addr_in_data_regions(data_regions, eb, addr16):
             break
@@ -279,7 +280,11 @@ def _autorecover_indirect_xtable(rom: bytes, bank: int, insn,
         # handlers at/above the table base are candidates for "code the
         # upward-growing table ran into"; targets below `base` live
         # elsewhere in the bank and must not bound the walk.
-        if eb == bank and base <= addr16 <= 0xFFFF:
+        # A slot that points back at the table base itself is a dummy /
+        # unused entry (Goof Troop $82:8FB1 JMP ($8FB2,X), slot 0 = $8FB2),
+        # not handler code the table runs into. Counting it would stop the
+        # walk at the second slot and drop every later target.
+        if eb == bank and base < addr16 <= 0xFFFF:
             inbank_handler_pcs.append(addr16)
         tbl_pc += entry_size
     if not entries:
@@ -1072,6 +1077,54 @@ def _labeled_successors(insn: Insn, key: DecodeKey, bank: int,
     return [(DecodeKey(addr24(bank, next_pc), post_m, post_x, post_p_stack), 'fall')]
 
 
+_PEA_STACK_OPS = frozenset((
+    0x48, 0x68, 0xDA, 0xFA, 0x5A, 0x7A, 0x8B, 0xAB, 0x0B, 0x2B, 0x4B, 0x08, 0x28, 0xF4,
+    0xD4, 0x62, 0x20, 0x22, 0xFC, 0x60, 0x6B, 0x40, 0x00, 0x02,
+))
+
+
+def _auto_pea_ptrcall_return(rom, bank: int, pc: int, m: int, x: int):
+    """Generic PEA <ret-1>; ...; JMP (abs,X) pointer-sourced call.
+
+    The PEA need not sit directly before the JMP (Yu Yu Hakusho IRQ dispatch:
+    PEA $05C5; LDA $50; CLC; ADC $05F7; TAX; JMP ($05CF,X)). Walk forward from
+    each candidate PEA within 16 bytes; if the decode lands exactly on the JMP
+    and nothing in between touches the stack, the dispatched RTS resumes at
+    PEA operand + 1. Returns that continuation, or None.
+    """
+    if rom is None:
+        return None
+    for back in range(3, 33):
+        pea_pc = (pc - back) & 0xFFFF
+        try:
+            off = lorom_offset(bank, pea_pc)
+        except AssertionError:
+            continue
+        if off + 2 >= image_length(rom) or rom[off] != 0xF4:
+            continue
+        operand = rom[off + 1] | (rom[off + 2] << 8)
+        cur = (pea_pc + 3) & 0xFFFF
+        ok = True
+        while cur != pc:
+            try:
+                o = lorom_offset(bank, cur)
+            except AssertionError:
+                ok = False
+                break
+            ins = decode_insn(rom, o, cur, bank, m=m, x=x)
+            if ins is None or ins.length == 0 or rom[o] in _PEA_STACK_OPS:
+                ok = False
+                break
+            nxt = (cur + ins.length) & 0xFFFF
+            if ((nxt - pea_pc) & 0xFFFF) > ((pc - pea_pc) & 0xFFFF):
+                ok = False
+                break
+            cur = nxt
+        if ok:
+            return (operand + 1) & 0xFFFF
+    return None
+
+
 def _pea_ptrcall_return_pc(rom: Optional[bytes], bank: int, pc: int,
                            fallback_next: int) -> int:
     """Return the RTS destination for `PEA <ret_minus_1>; JMP (ptr)`.
@@ -1213,6 +1266,7 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
     x_pulled = False
     x_pulled_size = 0
     x_added = 0
+    call_return = None
     budget = 0
     while budget < 96:
         budget += 1
@@ -1236,6 +1290,10 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
         if ins is None:
             return None
         op, mn = ins.opcode, ins.mnem
+        if mn == 'RTS' and call_return is not None:
+            pc = call_return
+            call_return = None
+            continue
         if mn in _TERMINATORS:
             return None
         if mn == 'REP':
@@ -1261,7 +1319,7 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
                     x_pulled = False
                     x_pulled_size = 0
                     x_added = 0
-            if ins.operand & 0x01 and (a_slot is not None or a_pulled):
+            if ins.operand & 0x01:
                 a_carry = 0
             if ins.operand & 0x08:
                 decimal = 0
@@ -1288,7 +1346,7 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
                     x_pulled = False
                     x_pulled_size = 0
                     x_added = 0
-            if ins.operand & 0x01 and (a_slot is not None or a_pulled):
+            if ins.operand & 0x01:
                 a_carry = 1
             if ins.operand & 0x08:
                 decimal = 1
@@ -1331,14 +1389,25 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
                 a_pulled = y_pulled
                 a_pulled_size = y_pulled_size
                 a_added = y_added
-                a_carry = None
             else:
                 a_slot = None
                 a_slot_size = 0
                 a_pulled = False
                 a_pulled_size = 0
                 a_added = 0
-                a_carry = None
+        elif op == 0x8A:                       # TXA
+            if m == x and x_pulled:
+                a_slot = None
+                a_slot_size = 0
+                a_pulled = True
+                a_pulled_size = x_pulled_size
+                a_added = x_added
+            else:
+                a_slot = None
+                a_slot_size = 0
+                a_pulled = False
+                a_pulled_size = 0
+                a_added = 0
         elif op == 0x18:                       # CLC
             if a_slot is not None or a_pulled:
                 a_carry = 0
@@ -1470,6 +1539,10 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
         elif op in (0x4C, 0x80):                  # JMP abs / BRA: follow
             pc = ins.operand & 0xFFFF
             continue
+        elif op == 0x20 and call_return is None and (x_pulled or y_pulled or a_pulled):
+            call_return = (pc + ins.length) & 0xFFFF
+            pc = ins.operand & 0xFFFF
+            continue
         elif op in (0x9A, 0x1B, 0xFB):           # TXS / TCS / XCE
             return None
         elif op in CONTROL_TRANSFER:
@@ -1511,7 +1584,8 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
             a_pulled = False
             a_pulled_size = 0
             a_added = 0
-            a_carry = None
+            if mn != 'LDA':
+                a_carry = None
             if op in Y_MUTATING:
                 y_slot = None
                 y_slot_size = 0
@@ -2566,6 +2640,15 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                             '_autorecovered': True,
                             '_single_target': True,
                         }
+            if (auth is not None and insn.mode == INDIR_X
+                    and not auth.get('ptr_call') and not auth.get('local_goto')
+                    and site_pc24 not in (indirect_dispatch or {})):
+                _pea_ret = _auto_pea_ptrcall_return(rom, bank, pc, key.m, key.x)
+                if _pea_ret is not None:
+                    auth = dict(auth)
+                    auth['ptr_call'] = True
+                    auth['return_pc'] = _pea_ret
+                    auth['frame_size'] = 2
             if auth is not None:
                 _reject_unimplemented_pointer_mode(
                     auth, site_pc24, insn, 'JMP/JML indirect')
@@ -2627,18 +2710,27 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                             (3 if insn.dispatch_kind == 'long' else 2))
                     # Register each in-bank target as a decode successor
                     # so reach-analysis + auto-promote pick up the handlers.
+                    # Auto-recovered non-local dispatches instead demand their
+                    # targets as separate analyzed entries: inlining every
+                    # handler turns a shared dispatcher into one giant graph
+                    # (bank83's JMP tables exhaust the decode budget). Explicit
+                    # cfg dispatches and local-goto runways keep local edges.
+                    split_autorecovered = (
+                        bool(auth.get('_autorecovered'))
+                        and not is_local_goto)
                     extra_succs = []
                     site_m = insn.m_flag & 1
                     site_x = insn.x_flag & 1
-                    for e in entries:
-                        if e is None or e == 0:
-                            continue
-                        eb = (e >> 16) & 0xFF
-                        e16 = e & 0xFFFF
-                        if eb == bank and 0x8000 <= e16 <= 0xFFFF:
-                            extra_succs.append(
-                                (DecodeKey(addr24(eb, e16), site_m, site_x, ()),
-                                 'jump'))
+                    if not split_autorecovered:
+                        for e in entries:
+                            if e is None or e == 0:
+                                continue
+                            eb = (e >> 16) & 0xFF
+                            e16 = e & 0xFFFF
+                            if eb == bank and 0x8000 <= e16 <= 0xFFFF:
+                                extra_succs.append(
+                                    (DecodeKey(addr24(eb, e16), site_m, site_x, ()),
+                                     'jump'))
                     # JMP/JML indirect is normally a TERMINATOR (no
                     # fall-through). The pointer-sourced CALL form (PEA <ret>;
                     # JMP (ptr)) is non-terminal: the dispatched handler RTSes
@@ -2673,7 +2765,10 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                                 item = (insn.addr & 0xFFFFFF, target, site_m, site_x)
                                 if item not in graph.unknown_callee_exit_sites:
                                     graph.unknown_callee_exit_sites.append(item)
-                            succ = []
+                            # The PEA'd continuation still executes after the
+                            # handlers return; decode it in the site widths.
+                            succ = [DecodeKey(addr24(bank, nxt), site_m, site_x,
+                                              key.p_stack)]
                         else:
                             if missing_targets or not return_modes:
                                 return_modes.add((site_m, site_x))

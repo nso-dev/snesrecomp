@@ -92,8 +92,8 @@ def _generate(
     reporter = progress or ProgressReporter()
     if region_paced and not instruction_blocks:
         raise ValueError("region-paced emission requires instruction-blocks")
-    if aot_resume and not region_paced:
-        raise ValueError("compiled resume requires region-paced emission")
+    if aot_resume and not instruction_blocks:
+        raise ValueError("compiled resume requires instruction-blocks")
     rom = pathlib.Path(rom).resolve()
     cfg_dir = pathlib.Path(cfg_dir).resolve()
     out_dir = pathlib.Path(out_dir).resolve()

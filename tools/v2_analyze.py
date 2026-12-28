@@ -210,6 +210,7 @@ def _load_cfgs(cfg_dir: pathlib.Path):
 
 def _seed_auto_vectors(parsed, rom: bytes) -> None:
     """Mirror v2_regen's byte-derived reset/NMI/IRQ roots."""
+    from snes65816 import is_rom_address, rom_offset
     from v2.emit_bank import BankEntry
 
     vector_base = vector_table_offset(rom)
@@ -223,11 +224,23 @@ def _seed_auto_vectors(parsed, rom: bytes) -> None:
         def vector(offset: int) -> int:
             return rom[vector_base + offset] | (rom[vector_base + offset + 1] << 8)
 
-        for name, pc in (
-                ("I_RESET", vector(0x1C)),
-                ("I_NMI", vector(0x0A)),
-                ("I_IRQ", vector(0x0E))):
+        def _is_real_sw_vec(pc: int) -> bool:
+            if pc < 0x8000 or pc == 0xFFFF or not is_rom_address(0, pc):
+                return False
+            off = rom_offset(0, pc)
+            if off < 0 or off >= len(rom):
+                return False
+            return rom[off] not in (0x00, 0xFF, 0xDB)
+
+        for name, pc, sw in (
+                ("I_RESET", vector(0x1C), False),
+                ("I_NMI", vector(0x0A), False),
+                ("I_IRQ", vector(0x0E), False),
+                ("I_COP", vector(0x04), True),
+                ("I_BRK", vector(0x06), True)):
             if pc in (0, 0xFFFF) or pc in existing_starts:
+                continue
+            if sw and not _is_real_sw_vec(pc):
                 continue
             cfg.entries.append(BankEntry(name=name, start=pc))
             existing_starts.add(pc)

@@ -162,3 +162,27 @@ def test_cross_bank_long_jump_is_an_exact_tail_demand():
     assert edge.kind == EdgeKind.DIRECT_TAIL_CALL
     assert edge.target == VariantKey(0x009000, 0, 1)
     assert edge.target in manifest.nodes
+
+def test_auto_recovered_indexed_jmp_demands_handlers_without_inlining():
+    rom = make_lorom_bank0({
+        0x8000: bytes([0x7C, 0x00, 0x81]),  # JMP ($8100,X)
+        0x8100: bytes([0x00, 0x90, 0x00, 0x91]),
+        0x9000: bytes([0x60]),
+        0x9100: bytes([0x60]),
+    })
+    manifest = _analyze(rom, ["func Root 8000 entry_mx:1,1"])
+    root = manifest.nodes[VariantKey(0x008000, 1, 1)]
+
+    assert root.disposition == NodeDisposition.AOT_ELIGIBLE
+    assert root.instruction_count == 1
+    edge_targets = {
+        edge.target for edge in root.demands
+        if edge.kind == EdgeKind.STATIC_DISPATCH
+    }
+    assert edge_targets == {
+        VariantKey(0x009000, 1, 1), VariantKey(0x009100, 1, 1)}
+    assert all(edge.resolution == EdgeResolution.AOT_EXACT
+               for edge in root.demands
+               if edge.kind == EdgeKind.STATIC_DISPATCH)
+    assert VariantKey(0x009000, 1, 1) in manifest.nodes
+    assert VariantKey(0x009100, 1, 1) in manifest.nodes

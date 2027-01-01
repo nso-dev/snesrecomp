@@ -102,7 +102,7 @@ def ensure_native_analyzer(executable=None) -> pathlib.Path:
 def build_manifest_native(*, rom_path, cfg_dir, all_cfg_roots=False,
                           additional_roots=(), executable=None,
                           max_insns=4096, max_nodes=100_000,
-                          force_lle=(), rom_data=None, collect_source_reads=False):
+                          force_lle=(), rom_data=None, collect_source_reads=False, reloc_regions=()):
     """Run the compiled analyzer and load its stable manifest contract."""
     executable = ensure_native_analyzer(executable)
     fd, temporary = tempfile.mkstemp(
@@ -155,6 +155,15 @@ def build_manifest_native(*, rom_path, cfg_dir, all_cfg_roots=False,
         command.extend((
             "--force-lle-file",
             write_arg_file("snesrecomp-native-force-lle-", force_lle_values),
+        ))
+    reloc_values = [
+        f"{pc24 & 0xFFFFFF:06X}:{length:X}:{rom_off:X}"
+        for pc24, length, rom_off in reloc_regions
+    ]
+    if reloc_values:
+        command.extend((
+            "--reloc-file",
+            write_arg_file("snesrecomp-native-reloc-", reloc_values),
         ))
     try:
         completed = subprocess.run(command, input=rom_data, capture_output=True, check=False)

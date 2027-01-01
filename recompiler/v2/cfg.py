@@ -197,19 +197,24 @@ def _compute_dominators(blocks: Dict[DecodeKey, V2Block],
     order: List[DecodeKey] = []
     visited: Set[DecodeKey] = set()
 
-    def dfs(node: DecodeKey):
+    # Iterative postorder DFS (same order as the recursive form) so deep
+    # instruction-block CFGs cannot exceed Python's recursion limit.
+    stack: List[tuple] = [(entry, False)]
+    while stack:
+        node, expanded = stack.pop()
+        if expanded:
+            order.append(node)
+            continue
         if node in visited:
-            return
+            continue
         visited.add(node)
         blk = blocks.get(node)
         if blk is None:
-            return
-        for s in blk.successors:
-            if s in blocks:
-                dfs(s)
-        order.append(node)
-
-    dfs(entry)
+            continue
+        stack.append((node, True))
+        for s in reversed(blk.successors):
+            if s in blocks and s not in visited:
+                stack.append((s, False))
     rpo = list(reversed(order))
     # Map each node to its position in RPO for the intersect step.
     rpo_index = {n: i for i, n in enumerate(rpo)}

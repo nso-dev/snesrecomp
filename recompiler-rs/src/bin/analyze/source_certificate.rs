@@ -305,7 +305,7 @@ pub(super) fn certify(
                         .collect();
                 }
                 if nodes.contains_key(&key) {
-                    let summary = summarize(key, &graph, inputs, rom, mapping, &poisoned, false);
+                    let (summary, _) = summarize(key, &graph, inputs, rom, mapping, &poisoned, false, &mut HashMap::new(), None);
                     if summary.demands != node.demands {
                         return Err(format!(
                             "{}: final discovery edges differ in source replay",
@@ -378,7 +378,7 @@ pub(super) fn certify(
                     &node
                 } else {
                     support_summary =
-                        summarize(key, &graph, inputs, rom, mapping, &poisoned, false);
+                        summarize(key, &graph, inputs, rom, mapping, &poisoned, false, &mut HashMap::new(), None).0;
                     &support_summary
                 };
                 if let Some(eq) = replay_equation(&graph, effective_node, probe.as_ref()) {

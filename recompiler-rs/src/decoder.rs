@@ -378,11 +378,72 @@ fn dispatch_target_is_padding(
     if blob.iter().all(|&b| b == 0x00) {
         return true;
     }
+    if matches!(blob[0], 0x02 | 0x42 | 0xCB | 0xDB) {
+        return true;
+    }
+    if blob[0] == 0x00 && blob[1] == 0x00 && blob[2] == 0x00 {
+        return true;
+    }
     false
 }
 
 /// True iff (bank, pc16) is inside any cfg `data_region`. Port of
 /// `_addr_in_data_regions`.
+
+fn hirom_target_plausible(
+    rom: &[u8],
+    mapping: RomMapping,
+    bank: u32,
+    pc16: u32,
+    reloc: &[RelocRegion],
+    in_m: u8,
+    in_x: u8,
+) -> bool {
+    if mapping != RomMapping::HiRom {
+        return true;
+    }
+    let mut pc = pc16 & 0xFFFF;
+    let mut m: u8 = in_m & 1;
+    let mut x: u8 = in_x & 1;
+    for _ in 0..12 {
+        let Some(off) = try_rom_offset(mapping, bank, pc, reloc) else {
+            return false;
+        };
+        if !crate::source_reads::available(rom, off + 1) {
+            return false;
+        }
+        let op = crate::source_reads::byte(rom, off);
+        if matches!(op, 0x00 | 0x02 | 0x42 | 0xCB | 0xDB) {
+            return false;
+        }
+        if matches!(op, 0x60 | 0x6B | 0x40 | 0x4C | 0x5C | 0x6C | 0x7C | 0xDC | 0x80 | 0x82
+            | 0x10 | 0x30 | 0x50 | 0x70 | 0x90 | 0xB0 | 0xD0 | 0xF0 | 0x20 | 0x22 | 0xFC)
+        {
+            return true;
+        }
+        if op == 0xC2 || op == 0xE2 {
+            if !crate::source_reads::available(rom, off + 2) { return false; }
+            let imm = crate::source_reads::byte(rom, off + 1);
+            if op == 0xC2 {
+                if (imm & 0x20) != 0 { m = 0; }
+                if (imm & 0x10) != 0 { x = 0; }
+            } else {
+                if (imm & 0x20) != 0 { m = 1; }
+                if (imm & 0x10) != 0 { x = 1; }
+            }
+            pc = (pc + 2) & 0xFFFF;
+            continue;
+        }
+        let Some(di) = decode_insn(rom, off, pc, bank, m, x) else { return false; };
+        let len = di.length as u32;
+        if len == 0 || pc + len > 0xFFFF {
+            return false;
+        }
+        pc = (pc + len) & 0xFFFF;
+    }
+    true
+}
+
 fn addr_in_data_regions(data_regions: Option<&[(u32, u32, u32)]>, bank: u32, pc16: u32) -> bool {
     let dr = match data_regions {
         Some(d) if !d.is_empty() => d,
@@ -481,10 +542,10 @@ fn autorecover_indirect_xtable(
     data_regions: Option<&[(u32, u32, u32)]>,
     reloc: &[RelocRegion],
     func_start: u32,
+    sibling_entry_pcs: Option<&std::collections::BTreeSet<u32>>,
 ) -> Option<Vec<u32>> {
     let base = insn.operand & 0xFFFF;
     let entry_size: u32 = if is_long_dispatch(insn, &[]) { 3 } else { 2 };
-    let max_entries = 256usize;
     // The operand is the address the index is added to, not necessarily
     // entry 0. Where the cfg `data_region` overlay proves the table starts
     // after the operand byte (Yoshi's Island `JSR ($DE84,X)` with its table
@@ -507,6 +568,8 @@ fn autorecover_indirect_xtable(
             }
         }
     }
+    let hirom_unbounded = mapping == RomMapping::HiRom && region_end.is_none() && (bank & 0x7F) >= 0x40;
+    let max_entries = 256usize;
     let mut entries: Vec<u32> = Vec::new();
     let mut tbl_pc = (base + index_bias) & 0xFFFF;
     let mut nulls_in_a_row = 0;
@@ -530,8 +593,18 @@ fn autorecover_indirect_xtable(
                 break;
             }
         }
+        if hirom_unbounded && entries.len() >= 64 && !inbank_handler_pcs.iter().any(|&h| h > base && h <= base + 512) {
+            break;
+        }
         if inbank_handler_pcs.iter().any(|&h| tbl_pc >= h) {
             break;
+        }
+        if !entries.is_empty() {
+            if let Some(sib) = sibling_entry_pcs {
+                if (tbl_pc & 0xFFFF) != (func_start & 0xFFFF) && sib.contains(&(tbl_pc & 0xFFFF)) {
+                    break;
+                }
+            }
         }
         let off = match try_rom_offset(mapping, bank, tbl_pc & 0xFFFF, reloc) {
             Some(o) => o,
@@ -560,18 +633,58 @@ fn autorecover_indirect_xtable(
             tbl_pc += entry_size;
             continue;
         }
+        if entry_size == 2 && addr16 == 0xFFFF && !entries.is_empty() {
+            let mut has_more = false;
+            for la in 1..=16u32 {
+                let la_pc = tbl_pc + la * 2;
+                if la_pc + 1 > 0xFFFF { break; }
+                if let Some(cb) = code_boundary { if la_pc >= cb { break; } }
+                if let Some(re) = region_end { if la_pc + 2 > re { break; } }
+                if inbank_handler_pcs.iter().any(|&h| la_pc >= h) { break; }
+                let Some(la_off) = try_rom_offset(mapping, bank, la_pc & 0xFFFF, reloc) else { break; };
+                if !crate::source_reads::available(rom, la_off + 2) { break; }
+                let la_a16 = crate::source_reads::byte(rom, la_off) as u32
+                    | ((crate::source_reads::byte(rom, la_off + 1) as u32) << 8);
+                if la_a16 == 0xFFFF || la_a16 == 0x0000 { continue; }
+                if la_a16 >= 0x8000 && la_a16 < 0xFFB0
+                    && !addr_in_data_regions(data_regions, bank, la_a16)
+                    && !dispatch_target_is_padding(rom, mapping, bank, la_a16, reloc)
+                    && hirom_target_plausible(rom, mapping, bank, la_a16, reloc, insn.m_flag, insn.x_flag)
+                {
+                    has_more = true;
+                }
+                break;
+            }
+            if has_more {
+                entries.push(0);
+                tbl_pc += entry_size;
+                continue;
+            }
+            break;
+        }
         nulls_in_a_row = 0;
-        if addr16 < 0x8000 {
+        let hirom_full_bank = mapping == RomMapping::HiRom && (eb & 0x7F) >= 0x40;
+        if (if hirom_full_bank { addr16 == 0 } else { addr16 < 0x0040 }) || addr16 >= 0xFFB0
+            || (entry_size == 3 && bank >= 0x80 && (0x40..0x80).contains(&eb))
+            || (!crate::rom::is_rom_address(mapping, eb, addr16) && addr_in_reloc_region(eb, addr16, reloc).is_none())
+        {
+            break;
+        }
+        if entry_size == 2 && base >= 0x8000 && addr16 < 0x8000
+            && entries.len() >= 2 && entries.iter().all(|&e| (e & 0xFFFF) >= 0x8000)
+        {
             break;
         }
         if addr_in_data_regions(data_regions, eb, addr16) {
             break;
         }
-        if dispatch_target_is_padding(rom, mapping, eb, addr16, reloc) {
+        if dispatch_target_is_padding(rom, mapping, eb, addr16, reloc)
+            || !hirom_target_plausible(rom, mapping, eb, addr16, reloc, insn.m_flag, insn.x_flag)
+        {
             break;
         }
         entries.push(full);
-        if eb == bank && base <= addr16 && addr16 <= 0xFFFF {
+        if eb == bank && base < addr16 && addr16 <= 0xFFFF {
             inbank_handler_pcs.push(addr16);
         }
         tbl_pc += entry_size;
@@ -1123,6 +1236,7 @@ pub fn decode_function(
         // restores the tracked entry width exactly.
         if let Some(sib) = env.sibling_entry_pcs {
             if edge_kind == "jump"
+                && pc != start
                 && sib.contains(&pc)
                 && !pred_in_territory
                 && key.p_stack.is_empty()
@@ -1263,6 +1377,8 @@ pub fn decode_function(
             let entry_size: u32 = if hk == "long" { 3 } else { 2 };
             let mut entries: Vec<u32> = Vec::new();
             let mut tbl_pc = (pc + insn.length as u32) & 0xFFFF;
+            let tbl_base = tbl_pc;
+            let mut inbank_handler_pcs: Vec<u32> = Vec::new();
             // A data region beginning exactly at the inline table supplies
             // its byte boundary. An unused slot targeting data inside that
             // boundary is not the end of the table (SMW sprite $36 precedes
@@ -1271,6 +1387,9 @@ pub fn decode_function(
             // code. Port of the Python decoder's `table_end`.
             let table_end = declared_inline_table_end(data_regions, bank, tbl_pc, entry_size);
             while entries.len() < 256 && tbl_pc + entry_size - 1 <= 0xFFFF {
+                if inbank_handler_pcs.iter().any(|&h| tbl_pc >= h) {
+                    break;
+                }
                 if let Some(te) = table_end {
                     if tbl_pc + entry_size > te {
                         break;
@@ -1289,7 +1408,7 @@ pub fn decode_function(
                 // to the interpreter.
                 if !entries.is_empty() {
                     if let Some(sib) = env.sibling_entry_pcs {
-                        if sib.contains(&(tbl_pc & 0xFFFF)) {
+                        if (tbl_pc & 0xFFFF) != start && sib.contains(&(tbl_pc & 0xFFFF)) {
                             break;
                         }
                     }
@@ -1311,11 +1430,11 @@ pub fn decode_function(
                         tbl_pc += entry_size;
                         continue;
                     }
-                    if addr16 < 0x8000 && addr_in_reloc_region(eb, addr16, reloc).is_none() {
-                        break;
-                    }
-                    let is_valid_lorom_bank = !(0x40..0x80).contains(&eb);
-                    if !is_valid_lorom_bank {
+                    if (addr16 < 0x0040 || addr16 >= 0xFFB0
+                        || (bank >= 0x80 && (0x40..0x80).contains(&eb))
+                        || !crate::rom::is_rom_address(mapping, eb, addr16))
+                        && addr_in_reloc_region(eb, addr16, reloc).is_none()
+                    {
                         break;
                     }
                     if dispatch_target_is_padding(rom, mapping, eb, addr16, reloc) {
@@ -1335,13 +1454,18 @@ pub fn decode_function(
                         }
                     }
                     entries.push((eb << 16) | addr16);
+                    if eb == bank && tbl_base < addr16 && addr16 <= 0xFFFF {
+                        inbank_handler_pcs.push(addr16);
+                    }
                 } else {
                     if addr16 == 0 {
                         entries.push(0);
                         tbl_pc += entry_size;
                         continue;
                     }
-                    if addr16 < 0x8000 && addr_in_reloc_region(bank, addr16, reloc).is_none() {
+                    if (addr16 < 0x0040 || addr16 >= 0xFFB0 || !crate::rom::is_rom_address(mapping, bank, addr16))
+                        && addr_in_reloc_region(bank, addr16, reloc).is_none()
+                    {
                         break;
                     }
                     if dispatch_target_is_padding(rom, mapping, bank, addr16, reloc) {
@@ -1361,6 +1485,9 @@ pub fn decode_function(
                         }
                     }
                     entries.push(addr16);
+                    if tbl_base < addr16 && addr16 <= 0xFFFF {
+                        inbank_handler_pcs.push(addr16);
+                    }
                 }
                 tbl_pc += entry_size;
             }
@@ -1404,6 +1531,7 @@ pub fn decode_function(
                     data_regions,
                     reloc,
                     start,
+                    env.sibling_entry_pcs,
                 ) {
                     auth = Some(Auth {
                         count: entries.len() as u32,
@@ -1453,7 +1581,7 @@ pub fn decode_function(
                     }
                 }
             }
-            if auth.is_none() && insn.mode == Mode::Indir && (insn.operand & 0xFFFF) >= 0x8000 {
+            if auth.is_none() && insn.mode == Mode::Indir && crate::rom::is_rom_address(mapping, bank, insn.operand & 0xFFFF) {
                 let tbl_pc = insn.operand & 0xFFFF;
                 let need = if is_long_dispatch(&insn, &[]) {
                     3usize
@@ -1476,7 +1604,7 @@ pub fn decode_function(
                     } else {
                         bank
                     };
-                    if tgt16 >= 0x8000
+                    if crate::rom::is_rom_address(mapping, tgt_bank, tgt16)
                         && !addr_in_data_regions(data_regions, tgt_bank, tgt16)
                         && !dispatch_target_is_padding(rom, mapping, tgt_bank, tgt16, reloc)
                     {
@@ -1761,7 +1889,7 @@ pub fn decode_function(
                         let eb = (entry >> 16) & 0xFF;
                         let e16 = entry & 0xFFFF;
                         if eb == bank
-                            && ((0x8000..=0xFFFF).contains(&e16)
+                            && (crate::rom::is_rom_address(mapping, eb, e16)
                                 || addr_in_reloc_region(eb, e16, reloc).is_some())
                         {
                             labeled_succ.push((
@@ -1820,7 +1948,7 @@ pub fn decode_function(
                         let eb = (e >> 16) & 0xFF;
                         let e16 = e & 0xFFFF;
                         if eb == bank
-                            && ((0x8000..=0xFFFF).contains(&e16)
+                            && (crate::rom::is_rom_address(mapping, eb, e16)
                                 || addr_in_reloc_region(eb, e16, reloc).is_some())
                         {
                             labeled_succ.push((DecodeKey::new(addr24(eb, e16), 1, 1), "jump"));
@@ -1871,6 +1999,7 @@ pub fn decode_function(
                     data_regions,
                     reloc,
                     start,
+                    env.sibling_entry_pcs,
                 ) {
                     ud_auth = Some(Auth {
                         count: entries.len() as u32,
@@ -2039,7 +2168,7 @@ pub fn decode_function(
                     } else {
                         bank
                     };
-                    if eb == bank && (0x8000..=0xFFFF).contains(&e16) {
+                    if eb == bank && crate::rom::is_rom_address(mapping, eb, e16) {
                         labeled_succ
                             .push((DecodeKey::new(addr24(eb, e16), site_m, site_x), "jump"));
                     }
@@ -2061,7 +2190,8 @@ pub fn decode_function(
             // jump table. Preserve JSR fall-through and let the emitted
             // runtime dispatcher resolve the target. ROM/register-range
             // operands remain suppressed below as likely phantom decodes.
-            if insn.operand & 0xFFFF < 0x2000 {
+            let jsr_base = insn.operand & 0xFFFF;
+            if jsr_base < 0x2000 || jsr_base >= 0x8000 {
                 insn.dispatch_runtime = true;
                 insn.dispatch_idx_reg = Some('X');
                 let labeled_succ = labeled_successors(
@@ -2520,62 +2650,147 @@ fn stack_delta_states(
         }
     }
 
-    let restoring_tcs = entry_stack_restore_tcs_keys(graph);
+    // Bitset representation of HashSet<Option<i32>> over -64..=64 plus None:
+    // lo bit i (0..=127) => Some(i as i32 - 64), hi bit 0 => Some(64), hi bit 1 => None.
+    #[inline]
+    fn bit_of(v: i32) -> (u128, u8) {
+        let c = v.clamp(-64, 64);
+        if c == 64 { (0, 1) } else { (1u128 << ((c + 64) as u32), 0) }
+    }
+    #[inline]
+    fn shift_bits(s: (u128, u8), delta: Option<i32>) -> (u128, u8) {
+        let Some(d) = delta else {
+            return if s.0 != 0 || s.1 != 0 { (0, 2) } else { (0, 0) };
+        };
+        if d == 0 {
+            return s;
+        }
+        let mut out_lo = 0u128;
+        let mut out_hi = s.1 & 2; // preserve None
+        if d > 0 {
+            let sh = d as u32;
+            if sh >= 128 {
+                if s.0 != 0 || (s.1 & 1) != 0 { out_hi |= 1; }
+            } else {
+                out_lo = s.0 << sh;
+                if (s.0 >> (128 - sh)) != 0 || (s.1 & 1) != 0 {
+                    out_hi |= 1;
+                }
+            }
+        } else {
+            let sh = (-d) as u32;
+            if sh >= 128 {
+                if s.0 != 0 || (s.1 & 1) != 0 { out_lo |= 1; }
+            } else {
+                let low_mask = (1u128 << sh) - 1;
+                out_lo = s.0 >> sh;
+                if (s.0 & low_mask) != 0 {
+                    out_lo |= 1; // clamped at -64
+                }
+                if (s.1 & 1) != 0 {
+                    out_lo |= 1u128 << (128 - sh);
+                }
+            }
+        }
+        (out_lo, out_hi)
+    }
+    fn bits_to_set(s: (u128, u8)) -> HashSet<Option<i32>> {
+        let mut out = HashSet::new();
+        let mut lo = s.0;
+        while lo != 0 {
+            let tz = lo.trailing_zeros();
+            out.insert(Some(tz as i32 - 64));
+            lo &= lo - 1;
+        }
+        if (s.1 & 1) != 0 { out.insert(Some(64)); }
+        if (s.1 & 2) != 0 { out.insert(None); }
+        out
+    }
+
     let Some(entry) = graph.entry.as_ref() else {
         return HashMap::new();
     };
-    let mut in_states: HashMap<DecodeKey, HashSet<Option<i32>>> =
-        HashMap::from([(entry.clone(), HashSet::from([Some(0)]))]);
-    let mut worklist = vec![entry.clone()];
-    let mut returns: HashMap<u32, HashSet<Option<i32>>> = HashMap::new();
-    while let Some(key) = worklist.pop() {
-        let Some(di) = graph.get(&key) else {
-            continue;
-        };
-        let states = in_states.get(&key).cloned().unwrap_or_default();
-        if states.is_empty() {
+    let insns = graph.insns();
+    if after_pc.is_none() {
+        let mut has_ret = false;
+        let mut has_stack_op = false;
+        for di in insns {
+            if matches!(di.insn.mnem, "RTS" | "RTL" | "RTI") {
+                has_ret = true;
+            }
+            if local_delta(&di.insn) != Some(0) {
+                has_stack_op = true;
+            }
+        }
+        if !has_ret {
+            return HashMap::new();
+        }
+        if !has_stack_op {
+            let mut returns: HashMap<u32, HashSet<Option<i32>>> = HashMap::new();
+            for di in insns {
+                if matches!(di.insn.mnem, "RTS" | "RTL" | "RTI") {
+                    returns.entry(di.insn.addr & 0xFFFFFF).or_default().insert(Some(0));
+                }
+            }
+            return returns;
+        }
+    }
+
+    let restoring_tcs = entry_stack_restore_tcs_keys(graph);
+    let mut key_to_idx: HashMap<&DecodeKey, usize> = HashMap::with_capacity(insns.len());
+    for (i, di) in insns.iter().enumerate() {
+        key_to_idx.insert(&di.key, i);
+    }
+    let Some(&entry_idx) = key_to_idx.get(entry) else {
+        return HashMap::new();
+    };
+    let zero_bit = bit_of(0);
+    let mut in_states: Vec<(u128, u8)> = vec![(0, 0); insns.len()];
+    let mut in_queue: Vec<bool> = vec![false; insns.len()];
+    in_states[entry_idx] = zero_bit;
+    in_queue[entry_idx] = true;
+    let mut worklist: Vec<usize> = vec![entry_idx];
+    let mut ret_bits: HashMap<u32, (u128, u8)> = HashMap::new();
+    while let Some(idx) = worklist.pop() {
+        in_queue[idx] = false;
+        let states = in_states[idx];
+        if states == (0, 0) {
             continue;
         }
+        let di = &insns[idx];
         let ins = &di.insn;
         if after_pc.is_none() && matches!(ins.mnem, "RTS" | "RTL" | "RTI") {
-            returns
-                .entry(ins.addr & 0xFFFFFF)
-                .or_default()
-                .extend(states);
+            let e = ret_bits.entry(ins.addr & 0xFFFFFF).or_insert((0, 0));
+            e.0 |= states.0;
+            e.1 |= states.1;
             continue;
         }
-        let mut next_states = HashSet::new();
-        if restoring_tcs.contains(&key) {
-            next_states.insert(Some(0));
+        let next_states = if restoring_tcs.contains(&di.key) {
+            zero_bit
         } else {
-            let delta = local_delta(ins);
-            for state in states {
-                next_states.insert(match (state, delta) {
-                    (Some(value), Some(change)) => Some((value + change).clamp(-64, 64)),
-                    _ => None,
-                });
-            }
-        }
+            shift_bits(states, local_delta(ins))
+        };
         if after_pc == Some(ins.addr & 0xFFFFFF) {
-            returns
-                .entry(ins.addr & 0xFFFFFF)
-                .or_default()
-                .extend(next_states.iter().copied());
+            let e = ret_bits.entry(ins.addr & 0xFFFFFF).or_insert((0, 0));
+            e.0 |= next_states.0;
+            e.1 |= next_states.1;
         }
         for successor in &di.successors {
-            if !graph.contains(successor) {
+            let Some(&sidx) = key_to_idx.get(successor) else {
                 continue;
-            }
-            let old = in_states.get(successor).cloned().unwrap_or_default();
-            let mut merged = old.clone();
-            merged.extend(next_states.iter().copied());
+            };
+            let old = in_states[sidx];
+            let merged = (old.0 | next_states.0, old.1 | next_states.1);
             if merged != old {
-                in_states.insert(successor.clone(), merged);
-                worklist.push(successor.clone());
+                in_states[sidx] = merged;
+                if !in_queue[sidx] {
+                    in_queue[sidx] = true;
+                    worklist.push(sidx);
+                }
             }
         }
     }
-    returns
+    ret_bits.into_iter().map(|(pc, b)| (pc, bits_to_set(b))).collect()
 }
 
 /// Deterministic structured diagnostic for the env-gated solver snapshot.
@@ -2615,7 +2830,7 @@ fn return_site_is_partial_nlr(
     };
     !states.is_empty()
         && states.iter().all(
-            |state| matches!(state, Some(value) if *value < 0 || (*value > 0 && *value < frame)),
+            |state| matches!(state, Some(value) if *value <= -frame || (*value > 0 && *value < frame)),
         )
 }
 
@@ -2661,8 +2876,23 @@ pub fn function_exit_mx_equation(
 
     for di in graph.insns() {
         let ins = &di.insn;
+        if ins.mnem == "PLP" && di.key.p_stack.is_empty() {
+            // Unmatched PLP pops a P pushed by a caller (e.g. PHP; ...; JML Common
+            // where Common ends PLP; RTL). Its restored (m, x) is unknown here.
+            dependencies.insert((0xFFFFFFFF, 0, 0));
+        }
         if matches!(ins.mnem, "RTS" | "RTL" | "RTI") {
             if return_site_is_partial_nlr(ins, &return_states) {
+                continue;
+            }
+            if matches!(ins.mnem, "RTS" | "RTL")
+                && return_states
+                    .get(&ins.addr)
+                    .is_some_and(|st| st.iter().any(|d| d.is_some_and(|n| n > 0)))
+            {
+                // Positive stack delta at RTS/RTL = PHA/PEA + RTS jump-table
+                // dispatch; exit (m, x) depends on the dispatched handler.
+                dependencies.insert((0xFFFFFFFF, 0, 0));
                 continue;
             }
             local_modes.insert((ins.m_flag & 1, ins.x_flag & 1));
@@ -3019,43 +3249,64 @@ pub fn classify_dispatch_helper_with_barrier(
     barrier: Option<&std::collections::BTreeSet<u32>>,
 ) -> Option<&'static str> {
     let mut insns: Vec<Insn> = Vec::new();
+    let mut cur_bank = bank;
     let mut pc = addr & 0xFFFF;
     let mut m = 1u8;
     let mut x = 1u8;
     let mut safety = 0;
+    let mut jmp_hops = 0;
     while safety < 256 {
         safety += 1;
         // cfg `mod_hook` / `mod_hook_target` past the entry: a host callback
         // (or a redirect) may change A, X, Y, D or memory mid-idiom.
-        if pc != (addr & 0xFFFF)
-            && barrier.is_some_and(|b| b.contains(&(((bank & 0xFF) << 16) | pc)))
+        if (cur_bank != bank || pc != (addr & 0xFFFF))
+            && barrier.is_some_and(|b| b.contains(&(((cur_bank & 0xFF) << 16) | pc)))
         {
             return None;
         }
-        if !is_rom_address(mapping, bank, pc) {
+        if !is_rom_address(mapping, cur_bank, pc) {
             return None;
         }
-        let offset = rom_offset_opt(mapping, bank, pc)?;
+        let offset = rom_offset_opt(mapping, cur_bank, pc)?;
         if !crate::source_reads::available(rom, offset + 1) {
             return None;
         }
-        let ins = decode_insn(rom, offset, pc, bank, m, x)?;
+        let ins = decode_insn(rom, offset, pc, cur_bank, m, x)?;
         let mnem = ins.mnem;
+        let opcode = ins.opcode;
+        let operand = ins.operand;
         let length = ins.length;
         if mnem == "REP" {
-            if ins.operand & 0x20 != 0 {
+            if operand & 0x20 != 0 {
                 m = 0;
             }
-            if ins.operand & 0x10 != 0 {
+            if operand & 0x10 != 0 {
                 x = 0;
             }
         } else if mnem == "SEP" {
-            if ins.operand & 0x20 != 0 {
+            if operand & 0x20 != 0 {
                 m = 1;
             }
-            if ins.operand & 0x10 != 0 {
+            if operand & 0x10 != 0 {
                 x = 1;
             }
+        }
+        // Follow unconditional tail trampolines (e.g. FastROM ExecutePtr -> JMP $FF94 -> JML [$0000]).
+        if matches!(opcode, 0x4C | 0x80 | 0x82) && jmp_hops < 4 {
+            jmp_hops += 1;
+            insns.push(ins);
+            pc = operand & 0xFFFF;
+            continue;
+        }
+        if opcode == 0x5C && jmp_hops < 4 {
+            jmp_hops += 1;
+            insns.push(ins);
+            cur_bank = (operand >> 16) & 0xFF;
+            pc = operand & 0xFFFF;
+            continue;
+        }
+        if matches!(mnem, "BRK" | "COP") {
+            return None;
         }
         let stop = matches!(
             mnem,
@@ -3071,11 +3322,47 @@ pub fn classify_dispatch_helper_with_barrier(
     if insns.is_empty() {
         return None;
     }
-    if !insns.iter().any(|i| i.mnem == "PLA" || i.mnem == "PLY") {
+    // Must pull caller's return address off stack (unbalanced PLA/PLY,
+    // not a balanced PHA..PLA / PHY..PLY save/restore around a call).
+    let mut depth: i32 = 0;
+    let mut pulled_ret = false;
+    let mut cm: i32 = 1;
+    let mut cx: i32 = 1;
+    for i in &insns {
+        match i.mnem {
+            "REP" => {
+                if i.operand & 0x20 != 0 { cm = 0; }
+                if i.operand & 0x10 != 0 { cx = 0; }
+            }
+            "SEP" => {
+                if i.operand & 0x20 != 0 { cm = 1; }
+                if i.operand & 0x10 != 0 { cx = 1; }
+            }
+            "PHA" => depth += 2 - cm,
+            "PHX" | "PHY" => depth += 2 - cx,
+            "PHP" | "PHB" | "PHK" => depth += 1,
+            "PHD" | "PEA" | "PEI" | "PER" => depth += 2,
+            "PLA" => {
+                depth -= 2 - cm;
+                if depth < 0 { pulled_ret = true; }
+            }
+            "PLY" => {
+                depth -= 2 - cx;
+                if depth < 0 { pulled_ret = true; }
+            }
+            "PLX" => depth -= 2 - cx,
+            "PLP" | "PLB" => depth -= 1,
+            "PLD" => depth -= 2,
+            _ => {}
+        }
+    }
+    if !pulled_ret {
         return None;
     }
     let last = insns.last().unwrap();
-    if !(last.mnem == "JMP" && matches!(last.mode, Mode::Indir | Mode::IndirX | Mode::IndirL)) {
+    if !(matches!(last.mnem, "JMP" | "JML")
+        && matches!(last.mode, Mode::Indir | Mode::IndirX | Mode::IndirL))
+    {
         return None;
     }
     let mut asl_seen = false;
@@ -3529,13 +3816,22 @@ pub fn detect_inline_arg_bytes_with_barrier(
                     }
                 }
             }
+            "INY" if y_pulled => {
+                y_added = (y_added + 1) & 0xFFFF;
+            }
             "PHY" => {
-                push_bytes(
-                    &mut stack_depth,
-                    &mut return_valid,
-                    &mut status_slots,
-                    if x != 0 { 1 } else { 2 },
-                );
+                let size = if x != 0 { 1 } else { 2 };
+                let start =
+                    push_bytes(&mut stack_depth, &mut return_valid, &mut status_slots, size);
+                if y_pulled && y_pulled_size == size && start == 1 {
+                    if y_added != 0 {
+                        if (return_valid | return_mask(start, size)) == 0b11 {
+                            return Some((y_added & 0xFF) as u8);
+                        }
+                    } else {
+                        return_valid |= return_mask(start, size);
+                    }
+                }
             }
             "PHP" => {
                 let start = push_bytes(&mut stack_depth, &mut return_valid, &mut status_slots, 1);
@@ -3557,36 +3853,19 @@ pub fn detect_inline_arg_bytes_with_barrier(
                 a_carry = None;
             }
             "PLY" => {
-                stack_depth += if x != 0 { 1 } else { 2 };
-                a_slot = None;
-                a_slot_size = 0;
-                a_pulled = false;
-                a_pulled_size = 0;
-                a_added = 0;
-                a_carry = None;
+                let size = if x != 0 { 1 } else { 2 };
                 y_slot = None;
                 y_slot_size = 0;
-                y_pulled = false;
-                y_pulled_size = 0;
+                y_pulled = return_bytes_valid(return_valid, stack_depth + 1, size);
+                y_pulled_size = if y_pulled { size } else { 0 };
                 y_added = 0;
+                stack_depth += i32::from(size);
             }
             "PLB" => {
                 stack_depth += 1;
-                a_slot = None;
-                a_slot_size = 0;
-                a_pulled = false;
-                a_pulled_size = 0;
-                a_added = 0;
-                a_carry = None;
             }
             "PLD" => {
                 stack_depth += 2;
-                a_slot = None;
-                a_slot_size = 0;
-                a_pulled = false;
-                a_pulled_size = 0;
-                a_added = 0;
-                a_carry = None;
             }
             "PLP" => {
                 let saved = status_slots.remove(&(stack_depth + 1))?;
@@ -3853,6 +4132,7 @@ pub(crate) fn decode_deps_match(
 #[derive(Default)]
 pub struct DecodeCache {
     map: Mutex<HashMap<CacheBase, Vec<DecodeCacheEntry>>>,
+    failed: Mutex<HashSet<CacheBase>>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
@@ -3891,6 +4171,10 @@ impl DecodeCache {
             end,
             env.callee_exit_mx.is_some(),
         );
+        if self.failed.lock().unwrap().contains(&base) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            panic!("cached_decode_budget_exhausted");
+        }
         {
             let map = self.map.lock().unwrap();
             if let Some(bucket) = map.get(&base) {
@@ -3905,7 +4189,15 @@ impl DecodeCache {
                 }
             }
         }
-        let g = Arc::new(decode_function(rom, bank, start, m, x, end, env));
+        let g = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decode_function(rom, bank, start, m, x, end, env)
+        })) {
+            Ok(g) => Arc::new(g),
+            Err(payload) => {
+                self.failed.lock().unwrap().insert(base);
+                std::panic::resume_unwind(payload);
+            }
+        };
         let (cem_deps, cmm_deps, sib_deps) = compute_deps(&g, env);
         self.misses.fetch_add(1, Ordering::Relaxed);
         self.map
@@ -3945,6 +4237,10 @@ impl DecodeCache {
             end,
             env.callee_exit_mx.is_some(),
         );
+        if self.failed.get_mut().unwrap().contains(&base) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            panic!("cached_decode_budget_exhausted");
+        }
         {
             let map = self.map.get_mut().unwrap();
             if let Some(bucket) = map.get(&base) {
@@ -3956,7 +4252,15 @@ impl DecodeCache {
                 }
             }
         }
-        let graph = Arc::new(decode_function(rom, bank, start, m, x, end, env));
+        let graph = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decode_function(rom, bank, start, m, x, end, env)
+        })) {
+            Ok(g) => Arc::new(g),
+            Err(payload) => {
+                self.failed.get_mut().unwrap().insert(base);
+                std::panic::resume_unwind(payload);
+            }
+        };
         let (cem_deps, cmm_deps, sib_deps) = compute_deps(&graph, env);
         self.misses.fetch_add(1, Ordering::Relaxed);
         self.map
@@ -5483,7 +5787,7 @@ mod tests {
     fn yi_xtable(rom: &[u8], regions: Option<&[(u32, u32, u32)]>) -> Option<Vec<u32>> {
         let insn = decode_insn(rom, 0x0008, 0x8008, 0, 1, 1).unwrap();
         assert_eq!(insn.operand & 0xFFFF, 0x800C);
-        autorecover_indirect_xtable(rom, RomMapping::LoRom, 0, &insn, regions, &[], 0x8005)
+        autorecover_indirect_xtable(rom, RomMapping::LoRom, 0, &insn, regions, &[], 0x8005, None)
     }
 
     #[test]
@@ -5529,7 +5833,8 @@ mod tests {
                     &insn,
                     regions,
                     &[],
-                    0x8000
+                    0x8000,
+                    None,
                 ),
                 Some(vec![0x009100, 0x009110])
             );

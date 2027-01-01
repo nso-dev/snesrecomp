@@ -116,6 +116,8 @@ class Read(IROp):
     seg: SegRef
     width: int               # 1 or 2 bytes
     out: Value
+    live_addr_pc: int = 0
+    live_rts_pc24: int = 0
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,7 @@ class Write(IROp):
     seg: SegRef
     src: Value
     width: int
+    live_addr_pc: int = 0
 
 
 # Register reads / writes (CpuState slots)

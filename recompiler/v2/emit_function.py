@@ -52,7 +52,7 @@ from v2.ir import (  # noqa: E402
     IROp, IRBlock, Value,
     CondBranch, Goto, IndirectGoto, Call, Return,
     PullReg, PushReg, Pull, Push, PushEffectiveAddress, Reg,
-    ConstI, ModOperand, Read, SegRef, SegKind,
+    ConstI, ModOperand, Read, Write, SegRef, SegKind,
 )
 
 
@@ -197,6 +197,31 @@ def _live_operand(insn, ops: List[IROp]) -> List[IROp]:
     charge, stays the IMM form.
     """
     pc = insn.addr & 0xFFFFFF
+    if insn.mnem in ('STA', 'STX', 'STY') and insn.mode != _MODE_IMM:
+        out_ops = []
+        patched = False
+        for o in ops:
+            if not patched and isinstance(o, Write) and o.seg.kind == SegKind.ABS_BANK and o.seg.index is None:
+                out_ops.append(Write(seg=o.seg, width=o.width, src=o.src, live_addr_pc=(pc + 1) & 0xFFFF))
+                patched = True
+            else:
+                out_ops.append(o)
+        if patched:
+            return out_ops
+    if insn.mnem in ('LDA', 'LDX', 'LDY') and insn.mode != _MODE_IMM:
+        out_ops = []
+        patched = False
+        for o in ops:
+            if not patched and isinstance(o, Read) and o.seg.kind in (SegKind.ABS_BANK, SegKind.LONG):
+                out_ops.append(Read(seg=o.seg, width=o.width, out=o.out, live_addr_pc=(pc + 1) & 0xFFFF))
+                patched = True
+            elif not patched and isinstance(o, Read) and o.seg.kind == SegKind.DIRECT and ((pc >> 16) in (0x7E, 0x7F)):
+                out_ops.append(Read(seg=o.seg, width=o.width, out=o.out, live_rts_pc24=pc))
+                patched = True
+            else:
+                out_ops.append(o)
+        if patched:
+            return out_ops
     if insn.mode != _MODE_IMM:
         raise ValueError(
             f"live_operand at ${pc:06X}: {insn.mnem} is not "
@@ -300,34 +325,28 @@ def _dynamic_charge_lines(insn, speed_expr: str = "8",
     charges = instr_runtime_charges(op, getattr(insn, 'x_flag', 1))
     out: List[str] = []
     if 'dp' in charges:
-        out.append(
-            f"if (cpu->D & 0xFF) {{ cpu->cycles += 1; "
-            f"cpu->master_cycles += {speed_expr}; }}  /* D.l != 0 */")
+        if not region_paced and speed_expr == "((g_memsel && (cpu->PB & 0x80)) ? 6 : 8)":
+            out.append("recomp_charge_d(cpu);")
+        else:
+            out.append(
+                f"if (cpu->D & 0xFF) {{ cpu->cycles += 1; "
+                f"cpu->master_cycles += {speed_expr}; }}  /* D.l != 0 */")
     if 'xcross' in charges:
         mode = getattr(insn, 'mode', None)
         base = getattr(insn, 'operand', 0) & 0xFFFF
+        _c1 = ("recomp_charge1(cpu);" if (not region_paced and speed_expr == "((g_memsel && (cpu->PB & 0x80)) ? 6 : 8)")
+               else f"cpu->cycles += 1; cpu->master_cycles += {speed_expr};")
         if mode == _MODE_ABS_X:
-            out.append(
-                f"if ((0x{base:04X} & 0xFF00) != ((0x{base:04X} + cpu->X) & 0xFF00))"
-                f" {{ cpu->cycles += 1; cpu->master_cycles += {speed_expr}; }}"
-                f"  /* abs,X read page-cross */")
+            out.append(f"if ((0x{base:04X} & 0xFF00) != ((0x{base:04X} + cpu->X) & 0xFF00)) {{ {_c1} }}")
         elif mode == _MODE_ABS_Y:
-            out.append(
-                f"if ((0x{base:04X} & 0xFF00) != ((0x{base:04X} + cpu->Y) & 0xFF00))"
-                f" {{ cpu->cycles += 1; cpu->master_cycles += {speed_expr}; }}"
-                f"  /* abs,Y read page-cross */")
+            out.append(f"if ((0x{base:04X} & 0xFF00) != ((0x{base:04X} + cpu->Y) & 0xFF00)) {{ {_c1} }}")
         elif mode == _MODE_INDIR_Y and not region_paced:
-            # (dp),Y: the pointer is only known at run time. Preview it from
-            # low WRAM like the region-paced recipe does (no bus read, open
-            # bus and clocks untouched); a pointer elsewhere stays a residual.
-            dp = getattr(insn, 'operand', 0) & 0xFF
+            dp_off = int(getattr(insn, "operand", 0)) & 0xFF
             out.append(
-                f"{{ uint16 _dpy_at = (uint16)(cpu->D + 0x{dp:02X}u); "
+                f"{{ uint16 _dpy_at = (uint16)(cpu->D + 0x{dp_off:02X}); "
                 f"if (_dpy_at < 0x1FFFu) {{ "
                 f"uint16 _dpy_ptr = (uint16)(cpu->ram[_dpy_at] | (cpu->ram[_dpy_at + 1u] << 8)); "
-                f"if ((_dpy_ptr & 0xFF00) != ((uint16)(_dpy_ptr + cpu->Y) & 0xFF00))"
-                f" {{ cpu->cycles += 1; cpu->master_cycles += {speed_expr}; }} }} }}"
-                f"  /* (dp),Y read page-cross */")
+                f"if ((_dpy_ptr & 0xFF00) != ((uint16)(_dpy_ptr + cpu->Y) & 0xFF00)) {{ {_c1} }} }} }}")
     return out
 
 
@@ -670,6 +689,8 @@ def emit_function(rom: bytes, bank: int, start: int,
                   hle_func=None,
                   hle_dispatch=None,
                   inline_arg_map=None,
+                  prebuilt_graph=None,
+                  group_entries=None,
                   terminal_jsr_sites=None,
                   noreturn_jsr_sites=None,
                   live_operand_sites=None,
@@ -679,6 +700,7 @@ def emit_function(rom: bytes, bank: int, start: int,
                   instruction_blocks: bool = False,
                   region_paced: bool = False,
                   aot_resume: bool = False,
+                  compact_resume: bool = False,
                   entry_s_offset: int = 0,
                   mod_hooks=None) -> str:
     """Emit a complete v2 C function source for one 65816 function.
@@ -729,7 +751,6 @@ def emit_function(rom: bytes, bank: int, start: int,
             "    _host_return_pc24 = ((uint32)cpu->PB << 16) |",
             "        (uint16)((((_host_rpch << 8) | _host_rpcl) + 1u) & 0xFFFFu);",
             "  }",
-            "  WatchdogCheck();",
             f"  if (!{upload_helper}(cpu)) {{",
             f"    fprintf(stderr, \"[apu] {base_func_name} HLE upload failed\\n\");",
             "  }",
@@ -750,16 +771,13 @@ def emit_function(rom: bytes, bank: int, start: int,
             "    if (_ret_s != _entry_s && !cpu_dispatch_has_entry(cpu, _rpc24)) {",
             "      int _anc_skip = cpu_resolve_ancestor_skip(_ret_s);",
             "      if (_anc_skip >= 0) {",
-            "        cpu_trace_mark_nlr_exit(BD_EXIT_KIND_TRAMPOLINE);",
-            "        RecompStackPop();",
+                "        RecompStackPop();",
             "        return (RecompReturn)_anc_skip;  /* HLE RTS return-to-ancestor */ }",
             "      if (interp_bridge_return_targets_owner(_ret_s, cpu->S)) {",
-            "        cpu_trace_mark_nlr_exit(BD_EXIT_KIND_TRAMPOLINE);",
-            "        RecompStackPopYield();",
+                "        RecompStackPopYield();",
             "        return interp_bridge_lle_yield_unwind(cpu, _rpc24);  /* HLE RTS return-to-interpreter-owner */ }",
             "    }",
-            "    cpu_trace_mark_nlr_exit(BD_EXIT_KIND_TRAMPOLINE);",
-            "    RecompStackPop();",
+                "    RecompStackPop();",
             f"    return cpu_dispatch_pc_from(cpu, _rpc24, (uint16)(_entry_s + 2u), 0x{pc24:06x}u);  /* HLE RTS dispatch */ }}",
             "}",
             "",
@@ -782,7 +800,6 @@ def emit_function(rom: bytes, bank: int, start: int,
             f"  g_last_recomp_func = \"{variant_name}\";",
             f"  RecompStackPush(\"{variant_name}\");",
             "  cpu_take_tailcall_return_context(NULL, NULL);",
-            "  WatchdogCheck();",
             f"  RecompReturn _r = {c_helper}(cpu);",
             "  RecompStackPop();",
             "  return _r;",
@@ -798,7 +815,7 @@ def emit_function(rom: bytes, bank: int, start: int,
     mod_target_pc24s = {((bank & 0xFF) << 16) | (t & 0xFFFF)
                         for _n, _s, targets in mod_by_pc24.values()
                         for t in targets}
-    graph = decode_function(rom, bank, start, entry_m, entry_x, end=end,
+    graph = prebuilt_graph if prebuilt_graph is not None else decode_function(rom, bank, start, entry_m, entry_x, end=end,
                             dispatch_helpers=dispatch_helpers,
                             indirect_call_tables=indirect_call_tables,
                             indirect_dispatch=indirect_dispatch,
@@ -843,7 +860,8 @@ def emit_function(rom: bytes, bank: int, start: int,
                     extra_leader_pcs=(
                         {pc24 & 0xFFFF for pc24 in hook_by_pc24}
                         | {pc24 & 0xFFFF for pc24 in mod_by_pc24}
-                        | {pc24 & 0xFFFF for pc24 in mod_target_pc24s}))
+                        | {pc24 & 0xFFFF for pc24 in mod_target_pc24s}
+                        | ({pc16 & 0xFFFF for pc16, _gm, _gx, _ws in group_entries} if group_entries else set())))
 
     # A tight, side-effect-free memory poll cannot execute atomically under
     # the LLE frame scheduler: the value it observes is commonly changed by
@@ -934,7 +952,8 @@ def emit_function(rom: bytes, bank: int, start: int,
     # variant gets its own C body. Hand-written entry points (I_RESET,
     # I_NMI, etc.) call into the cfg-default variant via aliases that
     # emit_bank produces.
-    func_name = f"{func_name}{_variant_suffix(entry_m, entry_x)}"
+    if not group_entries:
+        func_name = f"{func_name}{_variant_suffix(entry_m, entry_x)}"
 
     # Mint a per-function value-id counter shared across all blocks.
     counter = [0]
@@ -955,6 +974,9 @@ def emit_function(rom: bytes, bank: int, start: int,
         block_order.append(k)
         for s in cfg.blocks[k].successors:
             order_blocks(s)
+    if group_entries:
+        for _gpc, _gm, _gx, _gws in group_entries:
+            order_blocks(DecodeKey(((bank & 0xFF) << 16) | (_gpc & 0xFFFF), _gm & 1, _gx & 1))
     order_blocks(cfg.entry)
 
     # Any cfg block not reached via DFS (defensive — shouldn't happen for
@@ -1034,17 +1056,17 @@ def emit_function(rom: bytes, bank: int, start: int,
         # CpuState signature at the use site. Repeating an identical extern in
         # a same-bank caller is harmless and avoids compiler-specific implicit
         # declaration behavior.
-        declaration = ""
         if call_expr.endswith("(cpu)"):
             callee = call_expr[:-5]
             if callee and callee.replace("_", "").isalnum():
-                declaration = (
-                    f"extern RecompReturn {callee}(CpuState *cpu); ")
+                return (
+                    f"{prefix}return recomp_tail(cpu, {callee}, _entry_s, _hrv, _host_return_pc24);"
+                )
         return (
-            f"{prefix}{{ {declaration}cpu->host_return_valid = _hrv; "
+            f"{prefix}{{ cpu->host_return_valid = _hrv; "
             f"cpu_tailcall_inherit_return_context(_entry_s, _hrv); cpu_tailcall_set_host_return_pc24(_host_return_pc24); "
             f"RecompReturn _tc = {call_expr}; "
-            f"RecompStackPop(); return _tc; }}  {comment}"
+            f"RecompStackPop(); return _tc; }}"
         )
 
     def _lle_tail_stmt(target_pc24: int, site_pc24: int, comment: str,
@@ -1054,9 +1076,9 @@ def emit_function(rom: bytes, bank: int, start: int,
         # there is no generated callee prologue to consume it.
         return (
             f"{prefix}{{ cpu->host_return_valid = _hrv; "
-            f"RecompReturn _tc = interp_tier_dispatch_tail(cpu, "
+            f"RecompReturn _tc = cpu_dispatch_indirect_tail6(cpu, "
             f"{_transfer_target_expr(target_pc24, False)}, "
-            f"0x{site_pc24 & 0xFFFFFF:06X}u, _entry_s, _hrv); "
+            f"0x{site_pc24 & 0xFFFFFF:06X}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); "
             f"RecompStackPop(); return _tc; }}  {comment}"
         )
 
@@ -1612,9 +1634,13 @@ def emit_function(rom: bytes, bank: int, start: int,
             f"target outside this bank's import range */"
         )
 
+    mid_resume: Dict[object, List[Tuple[int, str]]] = {}
+    _mid_resume_taken = {_label_for(k) for k in block_order}
+    _YIELD_MNEMS = frozenset({'JSR', 'JSL', 'WAI', 'MVN', 'MVP', 'BRK', 'COP'})
     for key in block_order:
         block = cfg.blocks[key]
         lines: List[str] = []
+        _prev_can_yield = False
         block_terminated = False  # True if last op was branch/goto/return/call
         # Axis-5: master-clocks-per-CPU-cycle for this block's code region, used
         # to weight the dynamic (D.l/page-cross/branch-taken) master charges.
@@ -1770,8 +1796,14 @@ def emit_function(rom: bytes, bank: int, start: int,
                         f"inlined into synthesized dispatch below */"
                     )
                 continue
-            if not region_paced:
-                lines.append(_fetch_latch(rom, di_insn))
+            if aot_resume and not region_paced and (di_insn.addr & 0xFFFF) != (key.pc & 0xFFFF) and (not compact_resume or _prev_can_yield or di_insn.mnem in _YIELD_MNEMS):
+                _mr_pc16 = di_insn.addr & 0xFFFF
+                _mr_lbl = f"L_{_mr_pc16:04X}_M{key.m}X{key.x}"
+                if _mr_lbl not in _mid_resume_taken:
+                    lines.append(f"{_mr_lbl}: ;")
+                    _mid_resume_taken.add(_mr_lbl)
+                    mid_resume.setdefault(key, []).append((_mr_pc16, _mr_lbl))
+            _prev_can_yield = di_insn.mnem in _YIELD_MNEMS
             # Axis-2 step C dynamics: charge runtime-only modifiers (D.l != 0,
             # abs,X/Y and (dp),Y read page-cross) for this instruction before
             # its effect.
@@ -1800,9 +1832,8 @@ def emit_function(rom: bytes, bank: int, start: int,
                         # block const charged the not-taken base). Native mode;
                         # the emulation-only page-cross +1 is omitted (SNES game
                         # code runs e=0).
-                        lines.append(
-                            f"if ({pred}) {{ cpu->cycles += 1; "
-                            f"cpu->master_cycles += {_blk_spd_expr}; {target_stmt} }}")
+                        _bc1 = ("recomp_charge1(cpu);" if _blk_spd_expr == "((g_memsel && (cpu->PB & 0x80)) ? 6 : 8)" else f"cpu->cycles += 1; cpu->master_cycles += {_blk_spd_expr};")
+                        lines.append(f"if ({pred}) {{ {_bc1} {target_stmt} }}")
                     if fall is not None:
                         lines.append(_goto_or_return(fall, source_pc24=blk_pc24)
                                      + " /* fall-through */")
@@ -2108,9 +2139,9 @@ def emit_function(rom: bytes, bank: int, start: int,
                                         f"(void)cpu_trace_dispatch_oob(cpu, "
                                         f"0x{site_pc24:06x}, 0xFFFF);")
                                     lines.append(
-                                        f"{{ RecompReturn _r = interp_tier_dispatch_tail_ex(cpu, "
+                                        f"{{ RecompReturn _r = cpu_dispatch_indirect_tail6(cpu, "
                                         f"{_transfer_target_expr(site_pc24, False)}, 0x{site_pc24:06x}u, "
-                                        f"_entry_s, _hrv, true); RecompStackPop(); return _r; }} "
+                                        f"_entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); RecompStackPop(); return _r; }} "
                                         f"/* balanced_interp_dispatch */")
                             else:
                                 lines.append(
@@ -2145,29 +2176,26 @@ def emit_function(rom: bytes, bank: int, start: int,
                                         f"{{ uint16 _lo = cpu_read8(cpu, 0x00, 0x{ptr:04x}u); "
                                         f"uint16 _hi = cpu_read8(cpu, 0x00, 0x{(ptr + 1) & 0xFFFF:04x}u); "
                                         f"uint32 _ind_t = ((uint32)cpu->PB << 16) | ((_hi << 8) | _lo); "
-                                        f"RecompReturn _tc = interp_tier_dispatch_tail(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, _hrv); "
-                                        f"RecompStackPop(); return _tc; }}")
+                                        f"RecompStackPop(); return cpu_dispatch_indirect_tail6(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, _hrv, _host_return_pc24); }}")
                                 elif insn.opcode == 0x7C:
                                     lines.append(
                                         f"{{ uint16 _ea = (uint16)(0x{ptr:04x}u + (cpu->x_flag ? (cpu->X & 0xFFu) : cpu->X)); "
                                         f"uint16 _lo = cpu_read8(cpu, cpu->PB, _ea); "
                                         f"uint16 _hi = cpu_read8(cpu, cpu->PB, (uint16)(_ea + 1u)); "
                                         f"uint32 _ind_t = ((uint32)cpu->PB << 16) | ((_hi << 8) | _lo); "
-                                        f"RecompReturn _tc = interp_tier_dispatch_tail(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, _hrv); "
-                                        f"RecompStackPop(); return _tc; }}")
+                                        f"RecompStackPop(); return cpu_dispatch_indirect_tail6(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, _hrv, _host_return_pc24); }}")
                                 else:
                                     lines.append(
                                         f"{{ uint16 _lo = cpu_read8(cpu, 0x00, 0x{ptr:04x}u); "
                                         f"uint16 _hi = cpu_read8(cpu, 0x00, 0x{(ptr + 1) & 0xFFFF:04x}u); "
                                         f"uint8 _bk = cpu_read8(cpu, 0x00, 0x{(ptr + 2) & 0xFFFF:04x}u); "
                                         f"uint32 _ind_t = ((uint32)_bk << 16) | ((_hi << 8) | _lo); "
-                                        f"RecompReturn _tc = interp_tier_dispatch_tail(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, _hrv); "
-                                        f"RecompStackPop(); return _tc; }}")
+                                        f"RecompStackPop(); return cpu_dispatch_indirect_tail6(cpu, _ind_t, 0x{site_pc24:06x}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); }}")
                             else:
                                 lines.append(
-                                    f"return interp_tier_dispatch_balanced(cpu, "
-                                    f"{_transfer_target_expr(site_pc24, False)}, 0x{site_pc24:06x}u, "
-                                    f"_entry_s, _hrv, true); "
+                                    f"return cpu_dispatch_tail_pc_from(cpu, "
+                                    f"{_transfer_target_expr(site_pc24, False)}, _entry_s, _hrv, _host_return_pc24, _entry_s, "
+                                    f"0x{site_pc24:06x}u); "
                                     f"/* unresolved IndirectGoto */")
                         block_terminated = True
                 elif isinstance(op, (PushReg, PushEffectiveAddress)) and getattr(
@@ -2271,14 +2299,46 @@ def emit_function(rom: bytes, bank: int, start: int,
                     lines.append(f"if ((cpu->m_flag & 1) != {nxt.m & 1} || "
                                  f"(cpu->x_flag & 1) != {nxt.x & 1}) {{")
                     lines.append(
-                        f"  return interp_tier_dispatch_tail(cpu, "
+                        f"  return cpu_dispatch_indirect_tail6(cpu, "
                         f"{_transfer_target_expr(nxt_pc24, False)}, "
-                        f"0x{nxt_pc24:06X}u, _entry_s, _hrv); /* PLP restored other widths */")
+                        f"0x{nxt_pc24:06X}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); /* PLP restored other widths */")
                     lines.append("}")
-                lines.append(_goto_or_return(succs[0], source_pc24=blk_pc24)
-                             + " /* implicit fall-through */")
+                _handled_dyn_call = False
+                if (pairs and pairs[-1][0].mnem in ('JSR', 'JSL')
+                        and not getattr(pairs[-1][0], 'dispatch_call', False)):
+                    _cinsn = pairs[-1][0]
+                    _cp24 = (_cinsn.operand & 0xFFFFFF) if _cinsn.mnem == 'JSL' else (((bank & 0xFF) << 16) | (_cinsn.operand & 0xFFFF))
+                    _ck = (_cp24, _cinsn.m_flag & 1, _cinsn.x_flag & 1)
+                    _has_known_exit = (
+                        (callee_exit_mx and (_ck in callee_exit_mx or (_cp24 ^ 0x800000, _ck[1], _ck[2]) in callee_exit_mx))
+                        or (callee_exit_mx_modes and (_ck in callee_exit_mx_modes or (_cp24 ^ 0x800000, _ck[1], _ck[2]) in callee_exit_mx_modes))
+                    )
+                    if not _has_known_exit:
+                        nxt = succs[0]
+                        nxt_pc24 = ((bank & 0xFF) << 16) | (nxt.pc & 0xFFFF)
+                        from v2.codegen import has_exact_variant
+                        _dyn_succs = []
+                        for _dm in (0, 1):
+                            for _dx in (0, 1):
+                                if has_exact_variant(nxt_pc24, _dm, _dx):
+                                    _dyn_succs.append(type(nxt)(nxt.pc, _dm, _dx, getattr(nxt, 'p_stack', ())))
+                        if len(_dyn_succs) > 1:
+                            lines.append("switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {")
+                            fallback_stmt = None
+                            for _ds in _dyn_succs:
+                                _stmt = _goto_or_return(_ds, source_pc24=blk_pc24)
+                                if fallback_stmt is None:
+                                    fallback_stmt = _stmt
+                                _idx = ((_ds.m & 1) << 1) | (_ds.x & 1)
+                                lines.append(f"  case {_idx}: {_stmt} /* unknown-exit dynamic post-call M{_ds.m}X{_ds.x} */")
+                            lines.append(f"  default: {fallback_stmt}")
+                            lines.append("}")
+                            _handled_dyn_call = True
+                if not _handled_dyn_call:
+                    lines.append(_goto_or_return(succs[0], source_pc24=blk_pc24)
+                                 + " /* implicit fall-through */")
             elif (len(succs) > 1 and pairs
-                  and (pairs[-1][0].mnem in ('JSR', 'JSL')
+                  and (pairs[-1][0].mnem in ('JSR', 'JSL', 'PLP')
                        or getattr(pairs[-1][0], 'dispatch_call', False))):
                 lines.append("switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {")
                 seen_mx = set()
@@ -2293,10 +2353,28 @@ def emit_function(rom: bytes, bank: int, start: int,
                         fallback_stmt = stmt
                     idx = (mx[0] << 1) | mx[1]
                     lines.append(
-                        f"  case {idx}: {stmt} /* dynamic post-call M{mx[0]}X{mx[1]} */")
-                if fallback_stmt is not None:
+                        f"  case {idx}: {stmt} /* dynamic post-call/PLP M{mx[0]}X{mx[1]} */")
+                if pairs[-1][0].mnem == 'PLP':
+                    nxt = succs[0]
+                    nxt_pc24 = ((bank & 0xFF) << 16) | (nxt.pc & 0xFFFF)
+                    lines.append(
+                        f"  default: return cpu_dispatch_indirect_tail6(cpu, "
+                        f"{_transfer_target_expr(nxt_pc24, False)}, "
+                        f"0x{nxt_pc24:06X}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); /* PLP restored other widths */")
+                elif fallback_stmt is not None:
                     lines.append(f"  default: {fallback_stmt}")
                 lines.append("}")
+            elif len(succs) == 0 and pairs and pairs[-1][0].mnem in ('JSR', 'JSL'):
+                _cinsn = pairs[-1][0]
+                if not getattr(_cinsn, 'dispatch_terminal', False) and not getattr(_cinsn, 'no_return', False):
+                    _cont_pc16 = (_cinsn.addr + _cinsn.length) & 0xFFFF
+                    _cont_pc24 = ((bank & 0xFF) << 16) | _cont_pc16
+                    lines.append(
+                        f"return cpu_dispatch_indirect_tail6(cpu, "
+                        f"{_transfer_target_expr(_cont_pc24, False)}, "
+                        f"0x{blk_pc24:06X}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); "
+                        f"/* truncated call continuation */"
+                    )
             elif len(succs) > 1:
                 lines.append(_goto_or_return(succs[0], source_pc24=blk_pc24)
                              + " /* implicit fall-through */")
@@ -2327,76 +2405,42 @@ def emit_function(rom: bytes, bank: int, start: int,
                 # Fall-through PC = block start + the bytes of every decoded
                 # instruction in it (Insn carries .length, not an address; the
                 # block's start address is key.pc).
-                # Distinguish a PROVEN noreturn callee (empty exit set in
-                # callee_exit_mx_modes, e.g. a non-returning coroutine chainer
-                # followed by inline data bytes) from an unknown-exit truncation.
-                proven_noreturn = False
-                if pairs and callee_exit_mx_modes is not None:
-                    last_insn = pairs[-1][0]
-                    lm = getattr(last_insn, 'mnem', '')
-                    if lm == 'JSL' or (lm == 'JSR' and getattr(last_insn, 'length', 0) == 3):
-                        tp = (last_insn.operand & 0xFFFFFF) if lm == 'JSL' else (((bank & 0xFF) << 16) | (last_insn.operand & 0xFFFF))
-                        pm = getattr(last_insn, 'm_flag', key.m) & 1
-                        px = getattr(last_insn, 'x_flag', key.x) & 1
-                        mset = callee_exit_mx_modes.get((tp, pm, px))
-                        if mset is None:
-                            mset = callee_exit_mx_modes.get((tp ^ 0x800000, pm, px))
-                        if mset is not None and len(mset) == 0:
-                            proven_noreturn = True
-                if proven_noreturn:
-                    lines.append("return RECOMP_RETURN_NORMAL; /* proven noreturn callee */")
-                else:
-                    fall_pc16 = (key.pc + sum(int(insn.length)
-                                              for insn, _ in pairs)) & 0xFFFF
-                    fall_pc24 = ((bank & 0xFF) << 16) | fall_pc16
-                    site_trunc = ((bank & 0xFF) << 16) | (key.pc & 0xFFFF)
-                    lines.append(
-                        f"return interp_tier_dispatch_balanced(cpu, {_transfer_target_expr(fall_pc24, False)}, "
-                        f"0x{site_trunc:06x}u, _entry_s, _hrv, false); "
-                        f"/* truncated (no successor): dispatch continuation */")
+                # Never emit a stub return RECOMP_RETURN_NORMAL after a
+                # truncated call even when callee_exit_mx_modes has an empty
+                # exit set: a callee whose own CFG truncated (e.g. indirect
+                # dispatch or unlifted sub-call) also reports an empty exit set
+                # yet still returns at runtime. If a callee truly does not
+                # return, the call helper unwinds via non-zero RecompReturn and
+                # this line is unreachable; if it does return, recomp_bal
+                # runs the real continuation and keeps cpu->S balanced.
+                fall_pc16 = (key.pc + sum(int(insn.length)
+                                          for insn, _ in pairs)) & 0xFFFF
+                site_trunc = ((bank & 0xFF) << 16) | (key.pc & 0xFFFF)
+                lines.append(f"return recomp_bal(cpu, 0x{fall_pc16:04x}u, 0x{site_trunc:06x}u, _entry_s, _hrv);")
         block_lines[key] = lines
 
     # Interrupt returns (RTI) can land on any instruction boundary, not only
     # on block leaders. Give every later instruction of a block its own
     # resume label so a mid-block PC can be resumed natively.
-    mid_resume: Dict[object, List[Tuple[int, str]]] = {}
-    if aot_resume:
-        taken = {_label_for(k) for k in block_order}
-        for key in block_order:
-            lines = block_lines[key]
-            for insn, _ops in block_per_insn_ir.get(key, [])[1:]:
-                pc16 = insn.addr & 0xFFFF
-                label = f"L_{pc16:04X}_M{key.m}X{key.x}"
-                if label in taken:
-                    continue
-                needle = f"cpu_aot_fetch(cpu, 0x{pc16:04X}u,"
-                idx = next((j for j, ln in enumerate(lines) if needle in ln), None)
-                if idx is None:
-                    continue
-                lines.insert(idx, f"{label}: ;")
-                taken.add(label)
-                mid_resume.setdefault(key, []).append((pc16, label))
+    # mid_resume populated during block emission above.
 
     # Compose the function source with labels per block.
-    src: List[str] = []
-    src.append(f"RecompReturn {func_name}(CpuState *cpu) {{")
-    # Diagnostics — same call-stack plumbing v1 emitted, so the runtime
-    # debug_server's `call_stack` cmd and crash-handler attribution work.
-    src.append(f'  extern const char *g_last_recomp_func;')
-    src.append(f'  g_last_recomp_func = "{func_name}";')
-    src.append(f'  RecompStackPush("{func_name}");')
-    # Trace ring: function entry (carries name hash) — first entry per call.
+    _uses_pskip = any("_pending_skip" in ln for ls in block_lines.values() for ln in ls)
     fn_entry_pc = (bank << 16) | (start & 0xFFFF)
-    # A profile-promoted AOT call tree can stay native across enough guest
-    # calls to cross an event-driven host's frame deadline. Yield before
-    # entering the next architectural callee so the owning interpreter can
-    # deliver NMI/IRQ without discarding the already-pushed guest return frame.
-    src.append('  if (interp_bridge_lle_master_deadline_reached(cpu)) {')
-    src.append('    RecompStackPopYield();')
-    src.append(
-        f'    return interp_bridge_lle_yield_unwind(cpu, {_transfer_target_expr(fn_entry_pc, False)});'
-    )
-    src.append('  }')
+    own_inline_skip = _own_inline_skip(fn_entry_pc, inline_arg_map)
+    resume = aot_resume and not has_lle_memory_poll
+    _resume_fn = f"{func_name}_r" if group_entries else func_name
+    src: List[str] = []
+    if group_entries:
+        src.append(f"static RecompReturn {func_name}(CpuState *cpu, uint32 _entry) {{")
+        if resume:
+            src.append(f"  extern RecompReturn {_resume_fn}(CpuState *cpu);")
+        src.append('  RecompStackPush(NULL);')
+        src.append('  if (_entry && interp_bridge_lle_master_deadline_reached(cpu)) return recomp_yield(cpu, (uint16)((_entry >> 2) & 0xFFFFu));')
+    else:
+        src.append(f"RecompReturn {func_name}(CpuState *cpu) {{")
+        src.append('  RecompStackPush(NULL);')
+        src.append(f'  if (interp_bridge_lle_master_deadline_reached(cpu)) return recomp_yield(cpu, 0x{fn_entry_pc & 0xFFFF:04x}u);')
     if has_lle_memory_poll:
         src.append('  if (interp_bridge_in_lle_scheduler()) {')
         src.append('    RecompStackPopYield();')
@@ -2415,8 +2459,9 @@ def emit_function(rom: bytes, bank: int, start: int,
     #      in-flight NLR state.
     # Preceded by a `(void)` cast so the C compiler doesn't warn when
     # NLR detection didn't fire on this function (most functions).
-    src.append(f'  RecompReturn _pending_skip = RECOMP_RETURN_NORMAL;')
-    src.append(f'  (void)_pending_skip;  /* unused if no NLR site in this fn */')
+    if _uses_pskip:
+        src.append('  RecompReturn _pending_skip = RECOMP_RETURN_NORMAL;')
+        src.append('  (void)_pending_skip;')
     # cpu->S balance marker for the PEI-trampoline detector (2026-05-24,
     # narrow variant). Captured at function entry — codegen._emit_return
     # consults it when a Return op's source_pc24 is in _TRAMPOLINE_RETURNS.
@@ -2428,112 +2473,113 @@ def emit_function(rom: bytes, bank: int, start: int,
     # whose own CFG has no PEI. Conditional `_entry_s` left those
     # variants with an undeclared-identifier error at the trampoline
     # branch (mmx_08_v2.c bank-08 build break, 2026-05-24).
-    if entry_s_offset:
-        sign = '+' if entry_s_offset > 0 else '-'
-        src.append(
-            f'  uint16 _entry_s = (uint16)(cpu->S {sign} {abs(entry_s_offset)}u);'
-            f'  /* entry_s_offset:{entry_s_offset} — caller left stack imbalanced */')
+    _need_resume_switch = (resume and (len(block_order) > 1 or bool(mid_resume))) or bool(group_entries)
+    if not region_paced and not own_inline_skip and not os.environ.get('SNESRECOMP_EMIT_AOT_DENY_GATE'):
+        src.append('  uint16 _entry_s; uint8 _hrv; uint32 _host_return_pc24;')
+        _fn_arg = _resume_fn if resume else 'NULL'
+        _take_res = 1 if resume else 0
+        src.append(f'  const uint32 _aot_resume = cpu_aot_prologue(cpu, {_fn_arg}, &_entry_s, &_hrv, &_host_return_pc24, {_take_res}, {entry_s_offset});')
+        src.append('  (void)_entry_s; (void)_hrv; (void)_host_return_pc24; (void)_aot_resume;')
     else:
-        src.append(f'  uint16 _entry_s = cpu->S;')
-    # Option-1 cpu->S return-frame ABI (see docs/MULTI_TIER.md): capture whether
-    # a paired host-C caller exists at entry. RTS/RTL may host-return NORMAL
-    # only when _hrv==1 AND the stack is balanced (cpu->S == _entry_s);
-    # otherwise it dispatches on the popped PC. The caller sets
-    # cpu->host_return_valid right before each invoke (direct call -> 1;
-    # tail JMP/JML -> propagate the caller's _hrv; dispatch -> 0).
-    src.append(f'  uint8 _hrv = cpu->host_return_valid;')
-    src.append(f'  uint32 _host_return_pc24 = 0xFFFFFFFFu;')
-    src.append(f'  if (cpu_take_tailcall_return_context(&_entry_s, &_hrv)) {{')
-    src.append(f'    cpu->host_return_valid = _hrv;')
-    src.append(f'    _host_return_pc24 = cpu_take_tailcall_host_return_pc24();')
-    src.append(f'  }}')
-    # Compiled resume: a frame suspended at a deadline comes back through this
-    # prologue with its own entry S and return contract, then jumps to the
-    # instruction it stopped at (the switch after the entry-S record below).
-    # Not for variants that yield to the LLE scheduler at entry: they would
-    # yield before taking the resume. Interrupt handlers resume too: under the
-    # scheduler their RTI goes on at the popped PC (interp_bridge_aot_rti).
-    resume = aot_resume and not has_lle_memory_poll
-    if resume:
-        src.append(f'  const uint32 _aot_resume = cpu_take_aot_resume(&_entry_s, &_hrv);')
-    # Debug bisection guard (codegen-flag gated): after the prologue has
-    # established the ACTUAL invocation's _entry_s/_hrv (incl. tail-call
-    # context), tier the whole body to the interpreter if this node's PC is in
-    # the runtime deny set. Uses the runtime continuation, so it is sound for
-    # every entry path — enabling rebuild-free subset bisection of a seeded AOT
-    # set against the interpreter oracle. Off unless SNESRECOMP_EMIT_AOT_DENY_GATE.
-    if os.environ.get('SNESRECOMP_EMIT_AOT_DENY_GATE'):
-        src.append(
-            f'  if (rtl_aot_node_denied(0x{fn_entry_pc:06X}u)) {{ '
-            f'RecompStackPop(); return interp_tier_dispatch_balanced('
-            f'cpu, {_transfer_target_expr(fn_entry_pc, False)}, 0x{fn_entry_pc:06X}u, _entry_s, _hrv, false); }}')
-    if region_paced:
-        # The prologue samples the paired return frame (_entry_s + 1 up to
-        # + _hrv) with plain, unpaced reads: fall back only when those bytes
-        # reach the I/O window. Every compiled instruction that touches the
-        # stack carries its own guard (region_pacing.mmio_guard), so a stack
-        # near $1FFF alone does not send the whole body to the interpreter.
-        src.append('  if (cpu->emulation || ((_hrv == 2 || _hrv == 3) && (uint16)(_entry_s + _hrv) >= 0x2000u && '
-                   '(uint16)(_entry_s + 1u) < 0x6000u)) { RecompStackPop();')
+        if entry_s_offset:
+            src.append(f'  uint16 _entry_s = (uint16)(cpu->S + ({entry_s_offset}));')
+        else:
+            src.append('  uint16 _entry_s = cpu->S;')
+        src.append('  uint8 _hrv = cpu->host_return_valid;')
+        src.append('  uint32 _host_return_pc24 = 0xFFFFFFFFu;')
+        src.append('  if (cpu_take_tailcall_return_context(&_entry_s, &_hrv)) {')
+        src.append('    cpu->host_return_valid = _hrv;')
+        src.append('    _host_return_pc24 = cpu_take_tailcall_host_return_pc24();')
+        src.append('  }')
         if resume:
-            # A resumed frame goes on at the instruction it stopped at, not at
-            # the variant's entry, which it has already run past.
-            src.append('    if (_aot_resume) return interp_tier_dispatch_tail(cpu, _aot_resume, _aot_resume, _entry_s, _hrv);')
-        src.append(f'    return interp_tier_dispatch_tail(cpu, {_transfer_target_expr(fn_entry_pc, False)}, '
-                   f'0x{fn_entry_pc:06X}u, _entry_s, _hrv); }} /* native-mode pacing only */')
-    src.append(f'  if (_host_return_pc24 == 0xFFFFFFFFu && (_hrv == 2 || _hrv == 3)) {{')
-    # Preserve the latch around host return-PC sampling. cpu_read8 retains its
-    # mapped read semantics; architectural RTS/RTL reads still latch normally.
-    src.append(f'    uint8 _host_entry_bus = cpu->open_bus;')
-    src.append(f'    uint16 _host_rpcl = cpu_read8(cpu, 0x00, (uint16)(_entry_s + 1u));')
-    src.append(f'    uint16 _host_rpch = cpu_read8(cpu, 0x00, (uint16)(_entry_s + 2u));')
-    src.append(f'    uint8 _host_rpb = (_hrv == 3) ? cpu_read8(cpu, 0x00, (uint16)(_entry_s + 3u)) : cpu->PB;')
-    # A callee that consumes N inline argument bytes rewrites its own return
-    # frame (`LDA 3,S; ADC #N; STA 3,S`) and returns N bytes past the call.
-    # Its callers already continue there (the analyzer's inline-argument
-    # skip), so that rewritten address IS the host return. Sampling only the
-    # pushed address made the RTL treat it as foreign and dispatch the
-    # caller's continuation as a new frame, which the caller then ran again
-    # (Super Metroid: SpawnHdmaObject decoded through its PHP/PLP tail ran
-    # Phantoon2_Init twice and crashed Phantoon's room load). Before the
-    # tail was decoded through, its separate RTL re-sampled the frame after
-    # the rewrite, which hid the defect.
-    own_inline_skip = _own_inline_skip(fn_entry_pc, inline_arg_map)
-    src.append(f'    _host_return_pc24 = ((uint32)_host_rpb << 16) |')
-    if own_inline_skip:
-        src.append(f'        (uint16)((((_host_rpch << 8) | _host_rpcl) + 1u + {own_inline_skip}u) & 0xFFFFu);'
-                   f'  /* + inline argument bytes this function consumes */')
-    else:
-        src.append(f'        (uint16)((((_host_rpch << 8) | _host_rpcl) + 1u) & 0xFFFFu);')
-    src.append(f'    cpu->open_bus = _host_entry_bus;')
-    src.append(f'  }}')
-    src.append(f'  (void)_entry_s;  /* used by trampoline balance check */')
-    src.append(f'  (void)_hrv;')
-    src.append(f'  (void)_host_return_pc24;')
-    # Record this frame's entry-S parallel to the recomp call stack so a
-    # return-to-ancestor RTS (manual PLA/PLX/PLB rebalance + RTS) can be
-    # resolved to a SKIP_N non-local return (cpu_resolve_ancestor_skip).
-    # Index by the just-pushed g_recomp_stack_top; pop is implicit (top--).
-    src.append(f'  if (g_recomp_stack_top >= 1) g_cpu_entry_s[g_recomp_stack_top - 1] = _entry_s;')
-    if resume:
-        # The frame's variant: a deadline unwind records it, and the frame
-        # resumes only in it (another variant holding the same instruction can
-        # continue differently, e.g. after a PLP of the flags its entry pushed).
-        src.append(f'  if (g_recomp_stack_top >= 1) g_cpu_entry_fn[g_recomp_stack_top - 1] = {func_name};')
-    if resume:
-        # One case per instruction, keyed by (pc16, m, x) as the label is; the
-        # trailing comment is what program_emit collects into g_aot_resume_table.
-        src.append('  if (_aot_resume) {')
-        src.append('    switch ((((_aot_resume & 0xFFFFu) << 2) | ((cpu->m_flag & 1u) << 1) | (cpu->x_flag & 1u))) {')
+            src.append('  const uint32 _aot_resume = cpu_take_aot_resume(&_entry_s, &_hrv);')
+        if os.environ.get('SNESRECOMP_EMIT_AOT_DENY_GATE'):
+            src.append(
+                f'  if (rtl_aot_node_denied(0x{fn_entry_pc:06X}u)) {{ '
+                f'RecompStackPop(); return cpu_dispatch_tail_pc_from('
+                f'cpu, {_transfer_target_expr(fn_entry_pc, False)}, _entry_s, _hrv, _host_return_pc24, _entry_s, 0x{fn_entry_pc:06X}u); }}')
+        if region_paced:
+            src.append('  if (cpu->emulation || ((_hrv == 2 || _hrv == 3) && (uint16)(_entry_s + _hrv) >= 0x2000u && '
+                       '(uint16)(_entry_s + 1u) < 0x6000u)) { RecompStackPop();')
+            if resume:
+                src.append('    if (_aot_resume) return cpu_dispatch_indirect_tail6(cpu, _aot_resume, _aot_resume, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24);')
+            src.append(f'    return cpu_dispatch_indirect_tail6(cpu, {_transfer_target_expr(fn_entry_pc, False)}, '
+                       f'0x{fn_entry_pc:06X}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); }} /* native-mode pacing only */')
+        src.append('  if (_host_return_pc24 == 0xFFFFFFFFu && (_hrv == 2 || _hrv == 3)) {')
+        src.append('    uint8 _host_entry_bus = cpu->open_bus;')
+        src.append('    uint16 _host_rpcl = cpu_read8(cpu, 0x00, (uint16)(_entry_s + 1u));')
+        src.append('    uint16 _host_rpch = cpu_read8(cpu, 0x00, (uint16)(_entry_s + 2u));')
+        src.append('    uint8 _host_rpb = (_hrv == 3) ? cpu_read8(cpu, 0x00, (uint16)(_entry_s + 3u)) : cpu->PB;')
+        src.append('    _host_return_pc24 = ((uint32)_host_rpb << 16) |')
+        if own_inline_skip:
+            src.append(f'        (uint16)((((_host_rpch << 8) | _host_rpcl) + 1u + {own_inline_skip}u) & 0xFFFFu);')
+        else:
+            src.append('        (uint16)((((_host_rpch << 8) | _host_rpcl) + 1u) & 0xFFFFu);')
+        src.append('    cpu->open_bus = _host_entry_bus;')
+        src.append('  }')
+        src.append('  (void)_entry_s; (void)_hrv; (void)_host_return_pc24;')
+        src.append('  if (g_recomp_stack_top >= 1) g_cpu_entry_s[g_recomp_stack_top - 1] = _entry_s;')
+        if resume:
+            src.append(f'  if (g_recomp_stack_top >= 1) g_cpu_entry_fn[g_recomp_stack_top - 1] = {_resume_fn};')
+    _compact_keep = None
+    if False and compact_resume and resume:
+        import re as _re_cr
+        _compact_keep = {start & 0xFFFF}
+        if group_entries:
+            for _ge in group_entries:
+                _compact_keep.add((_ge[0] if isinstance(_ge, tuple) else _ge.pc) & 0xFFFF)
+        for _bl in block_lines.values():
+            for _ln in _bl:
+                if "recomp_yield(" in _ln or "interp_bridge_lle_yield_unwind(" in _ln:
+                    for _ym in _re_cr.finditer(r"0x([0-9a-fA-F]+)u", _ln):
+                        _compact_keep.add(int(_ym.group(1), 16) & 0xFFFF)
+        for _ml in mid_resume.values():
+            for _mp, _ in _ml:
+                _compact_keep.add(_mp & 0xFFFF)
+    if group_entries:
+        if resume:
+            src.append('  uint32 _go = _aot_resume ? (((_aot_resume & 0xFFFFu) << 2) | ((cpu->m_flag & 1u) << 1) | (cpu->x_flag & 1u)) : _entry;')
+        else:
+            src.append('  uint32 _go = _entry;')
+        src.append('  switch (_go) {')
+        _seen_cases = set()
         for key in block_order:
             pc16 = key.pc & 0xFFFF
-            src.append(f'      case 0x{(pc16 << 2) | (key.m << 1) | key.x:X}u: goto {_label_for(key)};'
-                       f'  /* aot-resume ${(bank << 16) | pc16:06X} m{key.m}x{key.x} */')
-            for mid_pc16, mid_label in mid_resume.get(key, []):
-                src.append(f'      case 0x{(mid_pc16 << 2) | (key.m << 1) | key.x:X}u: goto {mid_label};'
-                           f'  /* aot-resume ${(bank << 16) | mid_pc16:06X} m{key.m}x{key.x} */')
-        src.append('      default: cpu_aot_resume_miss(cpu, ((_aot_resume & 0xFFFFu) << 2) | '
-                   '((cpu->m_flag & 1u) << 1) | (cpu->x_flag & 1u));')
+            if _compact_keep is None or pc16 in _compact_keep:
+                _cv = (pc16 << 2) | (key.m << 1) | key.x
+                if _cv not in _seen_cases:
+                    _seen_cases.add(_cv)
+                    src.append(f'    case 0x{_cv:X}u: goto {_label_for(key)};')
+            if resume:
+                for mid_pc16, mid_label in mid_resume.get(key, []):
+                    _mcv = (mid_pc16 << 2) | (key.m << 1) | key.x
+                    if _mcv not in _seen_cases:
+                        _seen_cases.add(_mcv)
+                        src.append(f'    case 0x{_mcv:X}u: goto {mid_label};')
+        src.append('    default: cpu_aot_resume_miss(cpu, _go);')
+        src.append('  }')
+    elif _need_resume_switch:
+        _kept_blocks = [key for key in block_order if _compact_keep is None or (key.pc & 0xFFFF) in _compact_keep]
+        _all_rpc = [key.pc & 0xFFFF for key in _kept_blocks] + [mid_pc16 for key in block_order for mid_pc16, _ in mid_resume.get(key, [])]
+        _uniq_rpc = (len(_all_rpc) == len(set(_all_rpc)))
+        src.append('  if (_aot_resume) {')
+        if _uniq_rpc:
+            src.append('    switch (_aot_resume & 0xFFFFu) {')
+            for key in _kept_blocks:
+                pc16 = key.pc & 0xFFFF
+                src.append(f'      case 0x{pc16:X}u: goto {_label_for(key)};')
+            for key in block_order:
+                for mid_pc16, mid_label in mid_resume.get(key, []):
+                    src.append(f'      case 0x{mid_pc16:X}u: goto {mid_label};')
+        else:
+            src.append('    switch ((((_aot_resume & 0xFFFFu) << 2) | ((cpu->m_flag & 1u) << 1) | (cpu->x_flag & 1u))) {')
+            for key in _kept_blocks:
+                pc16 = key.pc & 0xFFFF
+                src.append(f'      case 0x{(pc16 << 2) | (key.m << 1) | key.x:X}u: goto {_label_for(key)};')
+            for key in block_order:
+                for mid_pc16, mid_label in mid_resume.get(key, []):
+                    src.append(f'      case 0x{(mid_pc16 << 2) | (key.m << 1) | key.x:X}u: goto {mid_label};')
+        src.append('      default: recomp_rmiss(cpu, _aot_resume);')
         src.append('    }')
         src.append('  }')
     # `entry_hook`: observational host callbacks (docs/ENTRY_HOOK.md).
@@ -2548,15 +2594,19 @@ def emit_function(rom: bytes, bank: int, start: int,
         src.append('  extern uint8 g_snes_mod_hook_armed[];')
         src.append('  extern uint32 snes_mod_hook_dispatch(CpuState *cpu, '
                    'unsigned slot, uint32 pc24);')
+    _block_idx = {k: idx for idx, k in enumerate(block_order)}
+    _back_edge_targets = {
+        succ
+        for idx, k in enumerate(block_order)
+        for succ in cfg.blocks[k].successors
+        if _block_idx.get(succ, len(block_order)) <= idx
+    }
     for i, key in enumerate(block_order):
         src.append(f"  {_label_for(key)}:")
-        # Trace block entry — gives us the SNES PC chain in the trace ring.
         block_pc24 = (bank << 16) | (key.pc & 0xFFFF)
-        # Watchdog: per-block heartbeat so tight inner loops trip the 5s
-        # frame timeout instead of freezing the runtime indefinitely.
-        # Cheap (counter bump + branch); v1 emitted at loop headers, v2
-        # gets it at every block since we don't yet identify back-edges.
-        src.append(f'    WatchdogCheck();')
+        _is_loop_header = key in _back_edge_targets
+        if _is_loop_header and get_rom_mapping() == ROM_MAP_SA1:
+            src.append('    WatchdogCheck();')
         # SA-1 MMC registers can remap code while a routine is live. Each
         # instruction is a block, so a mapper write cannot leave a stale
         # compiled continuation executing the previous ROM bytes. Check
@@ -2567,21 +2617,18 @@ def emit_function(rom: bytes, bank: int, start: int,
             src.append(
                 f'    if (!cpu_aot_rom_mapping_matches(0x{block_pc24:06X}u, '
                 f'0x{offset:X}u, {insn.length}u)) {{ RecompStackPop(); '
-                f'return interp_tier_dispatch_balanced(cpu, {_transfer_target_expr(block_pc24, False)}, '
-                f'0x{block_pc24:06X}u, _entry_s, _hrv, false); }}')
+                f'return cpu_dispatch_tail_pc_from(cpu, {_transfer_target_expr(block_pc24, False)}, '
+                f'_entry_s, _hrv, _host_return_pc24, _entry_s, 0x{block_pc24:06X}u); }}')
         # Profile-guided AOT may keep the CPU inside one generated function
         # across a frame boundary. Every CFG block starts at an architectural
         # instruction boundary, so it is safe to unwind here and resume this
         # exact PC through the owning interpreter after host events run.
         if region_paced:
             src.append('    cpu_aot_instruction_boundary(cpu);')
-        src.append(
-            f'    if (interp_bridge_lle_master_deadline_reached(cpu)) {{')
-        src.append('      RecompStackPopYield();')
-        src.append(
-            f'      return interp_bridge_lle_yield_unwind('
-            f'cpu, {_transfer_target_expr(block_pc24, False)});')
-        src.append('    }')
+        if _is_loop_header and get_rom_mapping() != ROM_MAP_SA1:
+            src.append(f'    if (recomp_poll(cpu)) return recomp_yield(cpu, 0x{block_pc24 & 0xFFFF:04x}u);')
+        elif region_paced or _is_loop_header:
+            src.append(f'    if (interp_bridge_lle_master_deadline_reached(cpu)) return recomp_yield(cpu, 0x{block_pc24 & 0xFFFF:04x}u);')
         # Once per execution of the hooked instruction: after the deadline
         # check (a yield there hands the instruction, and with it the report,
         # to the interpreter) and before the block's cycles are charged.
@@ -2597,14 +2644,20 @@ def emit_function(rom: bytes, bank: int, start: int,
         # advances the frame clock to the end of the block before its emitted
         # operations run; exposing that future timestamp to DSP-1 can let
         # firmware consume a word before the CPU has written it.
-        src.append(
-            '    cpu->coprocessor_master_cycles = cpu->master_cycles;')
-        # Axis-2: charge this block's static 65816 CPU cycles as one constant
-        # add (recompiler/snes_cycles.py). Near-free. Runtime-only modifiers
-        # (D.l/page-cross/branch-taken) are charged dynamically in block_lines.
-        # Axis-5: also charge the region-weighted MASTER clocks (CPU cycles x
-        # code-region speed) into cpu->master_cycles, which paces the SPC700.
+        # Axis-2/5: charge this block's static 65816 CPU cycles and master clocks.
         _cyc_const = _block_cycle_const(block_per_insn_ir.get(key, []))
+        _used_recomp_charge = False
+        if not region_paced and _cyc_const:
+            _spd_expr_c, _spd_const_c = _block_speed(bank, key.pc)
+            if _spd_const_c is not None:
+                src.append(f'    recomp_charge_const(cpu, {_cyc_const}u, {_cyc_const * _spd_const_c}u);')
+                _used_recomp_charge = True
+            elif _spd_expr_c == "((g_memsel && (cpu->PB & 0x80)) ? 6 : 8)":
+                src.append(f'    recomp_charge(cpu, {_cyc_const}u);')
+                _used_recomp_charge = True
+        if not _used_recomp_charge:
+            src.append(
+                '    cpu->coprocessor_master_cycles = cpu->master_cycles;')
         _paced_plan = None
         _io = None
         if region_paced:
@@ -2616,13 +2669,13 @@ def emit_function(rom: bytes, bank: int, start: int,
                                    live_operand=bool(block_pc24 in (set(live_operand_sites or ()) | set(mod_operand_sites or ()))))
             if _paced_plan is None:
                 src.append('    RecompStackPop();')
-                src.append(f'    return interp_tier_dispatch_tail(cpu, {_transfer_target_expr(block_pc24, False)}, '
-                           f'0x{block_pc24:06X}u, _entry_s, _hrv); /* unmodeled region-paced instruction */')
+                src.append(f'    return cpu_dispatch_indirect_tail6(cpu, {_transfer_target_expr(block_pc24, False)}, '
+                           f'0x{block_pc24:06X}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); /* unmodeled region-paced instruction */')
                 continue
             _pointer_fallback = (
-                f'RecompStackPop(); return interp_tier_dispatch_tail(cpu, '
+                f'RecompStackPop(); return cpu_dispatch_indirect_tail6(cpu, '
                 f'{_transfer_target_expr(block_pc24, False)}, '
-                f'0x{block_pc24:06X}u, _entry_s, _hrv);')
+                f'0x{block_pc24:06X}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24);')
             for _prefix_line in _paced_plan[2]:
                 src.append('    ' + _prefix_line.replace('@FALLBACK@', _pointer_fallback))
             _guard = mmio_guard(_insn)
@@ -2643,15 +2696,13 @@ def emit_function(rom: bytes, bank: int, start: int,
                                f'{_pointer_fallback} }} /* I/O: timed as interpreted, else LLE */')
             if _guard and _io is None:
                 src.append(f'    if ({_guard}) {{ RecompStackPop();')
-                src.append(f'      return interp_tier_dispatch_tail(cpu, {_transfer_target_expr(block_pc24, False)}, '
-                           f'0x{block_pc24:06X}u, _entry_s, _hrv); }} /* MMIO remains authoritative LLE */')
+                src.append(f'      return cpu_dispatch_indirect_tail6(cpu, {_transfer_target_expr(block_pc24, False)}, '
+                           f'0x{block_pc24:06X}u, _entry_s, (uint8)(_hrv | 0x80u), _host_return_pc24); }} /* MMIO remains authoritative LLE */')
             src.append('    ' + _fetch_latch(rom, _insn))
             # Compiled from here on: reported as the interpreter reports each
             # instruction (the bridge's PC hook).
             src.append(f'    cpu_aot_insn_begin(cpu, 0x{block_pc24 & 0xFFFF:04X}u);')
-        if aot_resume and not region_paced:
-            src.append(f'    cpu_aot_insn_begin(cpu, 0x{block_pc24 & 0xFFFF:04X}u);')
-        if _cyc_const:
+        if _cyc_const and not _used_recomp_charge:
             src.append(f'    cpu->cycles += {_cyc_const};')
             _spd_expr, _spd_const = _block_speed(bank, key.pc)
             if _paced_plan is not None:
@@ -2671,7 +2722,7 @@ def emit_function(rom: bytes, bank: int, start: int,
             # guest state live, so (S - entry_s) there is mid-flight, not an
             # imbalance. Pop it without recording a balance figure.
             stripped = ln.strip()
-            if stripped.startswith("return"):
+            if stripped.startswith("return") and not any(stripped.startswith(p) for p in ("return recomp_ret(", "return recomp_rti(", "return recomp_brk(", "return recomp_bal(", "return recomp_yield(", "return recomp_skip(", "return recomp_tail(")):
                 _pop = ("RecompStackPopYield"
                         if "interp_bridge_lle_yield_unwind" in stripped
                         else "RecompStackPop")
@@ -2684,6 +2735,12 @@ def emit_function(rom: bytes, bank: int, start: int,
     src.append("  RecompStackPop();")
     src.append("  return RECOMP_RETURN_NORMAL;")
     src.append("}")
+    if group_entries:
+        if resume:
+            src.append(f"RecompReturn {_resume_fn}(CpuState *cpu) {{ return {func_name}(cpu, 0u); }}")
+        for _gpc, _gm, _gx, _gws in group_entries:
+            _gtag = ((_gpc & 0xFFFF) << 2) | ((_gm & 1) << 1) | (_gx & 1)
+            src.append(f"RecompReturn {_gws}(CpuState *cpu) {{ return {func_name}(cpu, 0x{_gtag:X}u); }}")
     return "\n".join(src) + "\n"
 
 

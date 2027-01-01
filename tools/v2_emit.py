@@ -1,6 +1,7 @@
 """Analyze once, then atomically emit exact manifest-selected AOT variants."""
 
 from __future__ import annotations
+from pathlib import Path
 
 import argparse
 import hashlib
@@ -173,30 +174,284 @@ def _verified_cached_stats(out_dir: pathlib.Path,
 
 
 def _install_ram_routines(rom: bytes, parsed):
-    """Append each `ram_routine` blob to the ROM image and register a reloc
-    region redirecting its WRAM entry to the appended bytes, so the standard
-    offset-based Python decoder materializes an AOT body for it (matching the
-    native analyzer, which does the same against the ROM file). Returns
-    (extended_rom, tuple_of_VariantKey_roots)."""
+    from snes65816 import get_rom_mapping
+    from v2.cfg_loader import RamRoutine
+    from v2.wram_copy_discovery import discover_rom_to_wram_copies
+
     clear_reloc_regions()
     set_rom_image_size(len(rom))
     buf = bytearray(rom)
     roots = []
+    existing_spans = []
     for _bank, _path, cfg in parsed:
         for rr in getattr(cfg, "ram_routines", ()):  # noqa: B009
             base = len(buf)
             buf += rr.data
-            buf += b"\x00" * 8   # guard pad (outside the reloc region)
+            buf += bytes(8)
             register_reloc_region((rr.pc24 >> 16) & 0xFF, rr.pc24 & 0xFFFF,
                                   len(rr.data), base)
             roots.append(VariantKey(rr.pc24, rr.entry_m, rr.entry_x))
-    return bytes(buf), tuple(roots)
+            existing_spans.append((rr.pc24, rr.pc24 + len(rr.data)))
+    auto_relocs = []
+    for _bank, _path, cfg in parsed:
+        for rc in getattr(cfg, "ram_rom_copies", ()):  # noqa: B009
+            lo, hi = rc.pc24, rc.pc24 + rc.length
+            if any(not (hi <= elo or lo >= ehi) for elo, ehi in existing_spans):
+                continue
+            blob = rom[rc.rom_off:rc.rom_off + rc.length]
+            register_reloc_region((rc.pc24 >> 16) & 0xFF, rc.pc24 & 0xFFFF, len(blob), rc.rom_off)
+            existing_spans.append((lo, lo + len(blob)))
+            auto_relocs.append((rc.pc24, len(blob), rc.rom_off))
+            cfg.ram_routines.append(RamRoutine(pc24=rc.pc24, entry_m=1, entry_x=1, data=blob))
+    mapping = get_rom_mapping()
+    for reg in discover_rom_to_wram_copies(rom, mapping):
+        lo, hi = reg.dst_pc24, reg.dst_pc24 + reg.length
+        if any(not (hi <= elo or lo >= ehi) for elo, ehi in existing_spans):
+            continue
+        register_reloc_region(reg.dst_bank, reg.dst_addr, reg.length, reg.rom_off)
+        auto_relocs.append((reg.dst_pc24, reg.length, reg.rom_off))
+        existing_spans.append((lo, hi))
+        blob = rom[reg.rom_off:reg.rom_off + reg.length]
+        if parsed:
+            parsed[0][2].ram_routines.append(
+                RamRoutine(pc24=reg.dst_pc24, entry_m=1, entry_x=1,
+                           data=blob))
+        if blob and blob[0] not in (0x00, 0x02, 0x42, 0xDB, 0xFF):
+            roots.append(VariantKey(reg.dst_pc24, 1, 1))
+            roots.append(VariantKey(reg.dst_pc24, 0, 0))
+            roots.append(VariantKey(reg.dst_pc24, 1, 0))
+            roots.append(VariantKey(reg.dst_pc24, 0, 1))
+    return bytes(buf), tuple(roots), tuple(auto_relocs)
 
+
+def _emit_secondary_ram_overlays(
+    *,
+    rom_path: Path,
+    rom_bytes: bytes,
+    cfg_dir: Path,
+    out_dir: Path,
+    parsed,
+    args,
+) -> None:
+    import re, shutil, subprocess, tempfile
+    primary_spans = []
+    primary_rcs = []
+    secondary = []
+    for bank, _path, cfg in parsed:
+        live_ops = sorted(getattr(cfg, "live_operand", ()))
+        ov_funcs_all = getattr(cfg, "overlay_funcs", ())
+        for rc in getattr(cfg, "ram_rom_copies", ()):
+            lo, hi = rc.pc24, rc.pc24 + rc.length
+            if any(not (hi <= elo or lo >= ehi) for elo, ehi in primary_spans):
+                funcs = [(a, m, x) for (ro, a, m, x) in ov_funcs_all if ro == rc.rom_off]
+                if funcs:
+                    secondary.append((bank, rc, funcs, live_ops))
+            else:
+                primary_spans.append((lo, hi))
+                primary_rcs.append(rc)
+    if not secondary:
+        return
+    for old_f in out_dir.glob("bank*_ov*_v2.c"):
+        old_f.unlink()
+    ov_reg_path = out_dir / "overlays_v2.c"
+    if ov_reg_path.exists():
+        ov_reg_path.unlink()
+    all_decls = []
+    all_rows = []
+    env = dict(os.environ)
+    for k, (bank, rc, funcs, live_ops) in enumerate(secondary, start=1):
+        ov_lo = rc.pc24 & 0xFFFF
+        ov_hi = ov_lo + rc.length
+        prefix = f"ov{k}_"
+        with tempfile.TemporaryDirectory(prefix=f"snesrecomp-ov{k}-") as td:
+            td_cfg = Path(td) / "cfg"
+            td_out = Path(td) / "out"
+            td_cfg.mkdir()
+            for cf in cfg_dir.glob("*.cfg"):
+                if cf.name.lower() == f"bank{bank:02x}.cfg":
+                    continue
+                shutil.copy2(cf, td_cfg / cf.name)
+            bcfg_lines = [
+                f"bank = {bank:02X}",
+                f"ram_rom_copy {rc.pc24:06X} {rc.rom_off:X} {rc.length:X}",
+            ]
+            # Copy primary-overlay live_operand addresses into secondary overlays
+            # only when the overlay covers that WRAM offset AND has the exact same opcode byte.
+            prim_rc_lo = next((p for p in primary_rcs if p.pc24 == rc.pc24 and p.rom_off != rc.rom_off), None)
+            if prim_rc_lo is not None:
+                for lo_a in live_ops:
+                    if ov_lo <= lo_a < ov_hi:
+                        off = lo_a - ov_lo
+                        if off < prim_rc_lo.length and rom_bytes[rc.rom_off + off] == rom_bytes[prim_rc_lo.rom_off + off]:
+                            bcfg_lines.append(f"live_operand {lo_a:04X}")
+            for a, m, x in funcs:
+                bcfg_lines.append(f"func bank_{bank:02X}_{a:04X} {a:04X} entry_mx:{m},{x}")
+            (td_cfg / f"bank{bank:02x}.cfg").write_text(chr(10).join(bcfg_lines) + chr(10), encoding="utf-8")
+            cmd = [
+                sys.executable, str(Path(__file__).resolve()),
+                "--rom", str(rom_path),
+                "--cfg-roots",
+                "--no-secondary-overlays",
+                "--no-link-closure-check",
+                "--cfg-dir", str(td_cfg),
+                "--out-dir", str(td_out),
+            ]
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if res.returncode != 0:
+                print(f"v2_emit: overlay {k} (rom=0x{rc.rom_off:X}) emit failed: {res.stderr[-300:]}", file=sys.stderr)
+                continue
+            # Guard on 64 bytes of immutable code at the overlay's first root
+            # function (not the entire 16 KB block, which may contain mutable
+            # WRAM data tables alongside code — e.g. R-Type III ov1 $7E:D560).
+            # Pick a root function whose 64-byte code blob differs from the primary
+            # overlay (handles shared-prologue overlays like R-Type III Force engines).
+            prim_rc = next((p for p in primary_rcs if p.pc24 == rc.pc24 and p.rom_off != rc.rom_off), None)
+            sig_addr = funcs[0][0] & 0xFFFF
+            for fa, _m, _x in funcs:
+                a16 = fa & 0xFFFF
+                off = a16 - ov_lo
+                if 0 <= off <= rc.length - 64:
+                    b_sec = rom_bytes[rc.rom_off + off : rc.rom_off + off + 64]
+                    if prim_rc is None or b_sec != rom_bytes[prim_rc.rom_off + off : prim_rc.rom_off + off + 64]:
+                        sig_addr = a16
+                        break
+            sig_off = sig_addr - ov_lo
+            sig_len = min(64, rc.length - sig_off)
+            sig_pc24 = (rc.pc24 & 0xFF0000) | sig_addr
+            blob = rom_bytes[rc.rom_off + sig_off : rc.rom_off + sig_off + sig_len]
+            h = 2166136261
+            for byte in blob:
+                h ^= byte
+                h = (h * 16777619) & 0xFFFFFFFF
+            pat_fn = re.compile(r"\b((?:bank_" + f"{bank:02X}" + r"|_grp_" + f"{bank:02X}" + r")_[A-Za-z0-9_]+)\b")
+            # Prefix EVERY bank_{bank}_* / _grp_{bank}_* symbol defined in this overlay's bank files
+            # so there are zero duplicate symbols with the primary bank7e_v2.c.
+            ov_defined = set()
+            for bfile in sorted(td_out.glob(f"bank{bank:02x}*_v2.c")):
+                for dm in re.finditer(r"RecompReturn\s+((?:bank_" + f"{bank:02X}" + r"|_grp_" + f"{bank:02X}" + r")_[A-Za-z0-9_]+)\s*\(", bfile.read_text(encoding="utf-8")):
+                    ov_defined.add(dm.group(1))
+            def _repl(m):
+                full = m.group(1)
+                if full in ov_defined:
+                    return f"{prefix}{full}"
+                return full
+            # Collect extra extern decls from td_out/generated_decls.h for this overlay
+            ov_decls = []
+            td_decls = td_out / "generated_decls.h"
+            if td_decls.exists():
+                for dl in td_decls.read_text(encoding="utf-8").splitlines():
+                    if dl.startswith("RecompReturn "):
+                        ov_decls.append("extern " + pat_fn.sub(_repl, dl))
+            decl_hdr = chr(10).join(ov_decls) + chr(10) if ov_decls else ""
+            for idx_c, bfile in enumerate(sorted(td_out.glob(f"bank{bank:02x}*_v2.c"))):
+                text = bfile.read_text(encoding="utf-8")
+                text = pat_fn.sub(_repl, text)
+                # Insert extra extern decls right after #include "generated_decls.h"
+                text = text.replace('#include "generated_decls.h"', '#include "generated_decls.h"' + chr(10) + decl_hdr, 1)
+                def _stub_oob_ov_funcs(src_text: str) -> str:
+                    out = []
+                    lines = src_text.splitlines(True)
+                    i = 0
+                    n = len(lines)
+                    fn_re = re.compile(r"^RecompReturn\s+ov\d+_bank_" + f"{bank:02X}" + r"_([0-9A-F]{4})_M[01]X[01]\(CpuState \*cpu\)\s*\{")
+                    while i < n:
+                        m = fn_re.match(lines[i])
+                        if m:
+                            addr16 = int(m.group(1), 16)
+                            if not (ov_lo <= addr16 < ov_hi):
+                                hdr = lines[i].rstrip()
+                                depth = hdr.count("{") - hdr.count("}")
+                                i += 1
+                                while i < n and depth > 0:
+                                    depth += lines[i].count("{") - lines[i].count("}")
+                                    i += 1
+                                sig = hdr.split("{", 1)[0].rstrip() + " {"
+                                pc24 = ((bank & 0xFF) << 16) | addr16
+                                out.append(sig + f" return cpu_dispatch_indirect_tail6(cpu, 0x{pc24:06X}u, 0x{pc24:06X}u, cpu->S, 0, 0); }}\n")
+                                continue
+                        out.append(lines[i])
+                        i += 1
+                    # Also rewrite out-of-range goto L_XXXX_M* inside in-range labels
+                    # so cross-overlay JMPs (e.g. 7E:C000 -> 7E:2000) dispatch dynamically.
+                    out2 = []
+                    lbl_re = re.compile(r"^L_([0-9A-F]{4})_M[01]X[01]:")
+                    goto_re = re.compile(r"^(\s*)goto L_([0-9A-F]{4})_M[01]X[01];\s*$")
+                    cur_lbl = None
+                    for ln in out:
+                        if not ln.startswith("case "):
+                            lm = lbl_re.match(ln)
+                            if lm:
+                                cur_lbl = int(lm.group(1), 16)
+                            elif cur_lbl is not None and (ov_lo <= cur_lbl < ov_hi):
+                                gm = goto_re.match(ln)
+                                if gm:
+                                    ta = int(gm.group(2), 16)
+                                    if not (ov_lo <= ta < ov_hi):
+                                        t_pc24 = ((bank & 0xFF) << 16) | ta
+                                        s_pc24 = ((bank & 0xFF) << 16) | cur_lbl
+                                        out2.append(f"{gm.group(1)}{{ cpu->host_return_valid = _hrv; RecompReturn _tc = cpu_dispatch_indirect_tail6(cpu, 0x{t_pc24:06X}u, 0x{s_pc24:06X}u, _entry_s, _hrv, _host_return_pc24); RecompStackPop(); return _tc; }}\n")
+                                        continue
+                        out2.append(ln)
+                    return "".join(out2)
+                text = _stub_oob_ov_funcs(text)
+                dst_name = f"bank{bank:02x}_ov{k}_p{idx_c}_v2.c"
+                (out_dir / dst_name).write_text(text, encoding="utf-8")
+            disp_c = (td_out / "dispatch_v2.c").read_text(encoding="utf-8")
+            ov_map = {}  # pc24 -> [v0, v1, v2, v3]
+            pat_row = re.compile(r"\{\s*0x([0-9A-Fa-f]+)u,\s*\{\s*([^}]+)\s*\}")
+            for rm in pat_row.finditer(disp_c):
+                pc24 = int(rm.group(1), 16)
+                if not (rc.pc24 <= pc24 < rc.pc24 + rc.length):
+                    continue
+                vtoks = [t.strip() for t in rm.group(2).split(",")]
+                if len(vtoks) != 4:
+                    continue
+                slots = ov_map.setdefault(pc24, ["NULL", "NULL", "NULL", "NULL"])
+                for idx_v, vt in enumerate(vtoks):
+                    if vt != "NULL":
+                        nvt = pat_fn.sub(_repl, vt)
+                        all_decls.append(f"extern RecompReturn {nvt}(CpuState *cpu);")
+                        slots[idx_v] = nvt
+            # Also include every mid-function AOT resume entry so NMI/IRQ RTI resumes natively!
+            pat_res = re.compile(r"\{\s*0x([0-9A-Fa-f]+)u,\s*([0-3]),\s*([A-Za-z0-9_]+)\s*\}")
+            for rm in pat_res.finditer(disp_c):
+                pc24 = int(rm.group(1), 16)
+                if not (rc.pc24 <= pc24 < rc.pc24 + rc.length):
+                    continue
+                mx_i = int(rm.group(2))
+                vt = rm.group(3)
+                slots = ov_map.setdefault(pc24, ["NULL", "NULL", "NULL", "NULL"])
+                if slots[mx_i] == "NULL":
+                    nvt = pat_fn.sub(_repl, vt)
+                    all_decls.append(f"extern RecompReturn {nvt}(CpuState *cpu);")
+                    slots[mx_i] = nvt
+            for pc24, slots in sorted(ov_map.items()):
+                all_rows.append(f"    {{ 0x{pc24:06X}u, 0x{sig_pc24:06X}u, 0x{sig_len:X}u, 0x{h:08X}u, {{ {', '.join(slots)} }} }},")
+            print(f"v2_emit: emitted secondary overlay {k} (0x{rc.pc24:06X} <- rom 0x{rc.rom_off:X}, {len(funcs)} roots, hash=0x{h:08X})")
+    if all_rows:
+        decls_uniq = sorted(set(all_decls))
+        ov_c = [
+            '#include "cpu_state.h"',
+            '#include "program_module.h"',
+            "",
+            *decls_uniq,
+            "",
+            "static const RamOverlayEntry s_ram_overlays[] = {",
+            *all_rows,
+            "};",
+            "",
+            "SNES_PROGRAM_MODULE_CONSTRUCTOR(_register_ram_overlays) {",
+            "    cpu_register_ram_overlays(s_ram_overlays, (unsigned)(sizeof(s_ram_overlays) / sizeof(s_ram_overlays[0])));",
+            "}",
+            "",
+        ]
+        ov_reg_path.write_text(chr(10).join(ov_c), encoding="utf-8")
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="manifest-driven LLE-first v2 generation")
     parser.add_argument("--rom", required=True)
+    parser.add_argument("--no-secondary-overlays", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--cfg-dir", required=True)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--source-root", action="append", default=[])
@@ -245,12 +500,15 @@ def main() -> int:
                         help="probe all M/X modes at byte-authoritative declared entries; "
                              "contradictory paths remain LLE (requires gameplay qualification)")
     parser.add_argument("--no-hle", action="store_true")
+    parser.add_argument("--compact-resume", action="store_true", default=False, help="opt-in: emit aot_resume entries only at block leaders and yield sites")
+    parser.add_argument("--pure-native", action="store_true", default=False, help="opt-in: emit pure-native AOT table dispatch with zero interp_tier/indirect/bal sites")
     parser.add_argument("--image-overlay", action="append", default=[],
                         help="apply a project IPS overlay to loaded bytes; never writes the original image")
     parser.add_argument("--image-overlay-sha256", action="append", default=[])
     parser.add_argument("--image-original-sha256")
     parser.add_argument("--max-insns", type=int, default=4096)
-    parser.add_argument("--max-nodes", type=int, default=100_000)
+    parser.add_argument("--max-nodes", type=int, default=None,
+                        help="analyzer node cap (default: scales with ROM size, 100k/MB, min 100k)")
     parser.add_argument("--instruction-blocks", action="store_true",
                         help="check host deadlines at every guest instruction boundary")
     parser.add_argument(
@@ -270,15 +528,16 @@ def main() -> int:
         help="emit source_reads.json and source_reads_v2.c proof metadata "
              "(disabled by default; unused at runtime in NSO)")
     parser.add_argument(
-        "--bank-shard-threshold-kib", type=int, default=512,
+        "--bank-shard-threshold-kib", type=int, default=2048,
         help="shard generated banks at or above this source size into "
              "stable translation units (default: 512 KiB; 0 shards every "
              "non-empty bank)")
     parser.add_argument(
         "--bank-shard-pc-span", type=lambda value: int(value, 0),
-        default=0x0400,
+        default=0x2000,
         help="entry-PC range per bank translation unit (default: 0x400; "
              "0 disables sharding)")
+    parser.add_argument("--allow-incomplete", action="store_true", help="Do not fail build on unresolved static targets")
     args = parser.parse_args()
     if args.region_paced and not args.instruction_blocks:
         parser.error("--region-paced requires --instruction-blocks")
@@ -351,7 +610,7 @@ def _generate(args, parser, cfg_dir, *, symbol_roots=()):
     # their WRAM entries decode as ordinary AOT bodies. The native analyzer
     # seeds the same WRAM roots from cfg; passing them as additional roots
     # too keeps the demand explicit.
-    rom, ram_routine_roots = _install_ram_routines(rom, parsed)
+    rom, ram_routine_roots, auto_relocs = _install_ram_routines(rom, parsed)
     try:
         native_path = ensure_native_analyzer()
     except (OSError, RuntimeError) as exc:
@@ -411,6 +670,10 @@ def _generate(args, parser, cfg_dir, *, symbol_roots=()):
             inputs += "\0recipe=" + args.generation_recipe_digest.lower()
         return hashlib.sha256(inputs.encode()).hexdigest()
 
+    effective_max_nodes = (
+        args.max_nodes if args.max_nodes is not None
+        else max(100_000, ((len(rom) + 1_048_575) // 1_048_576) * 100_000)
+    )
     generator_digest = generator_digest_for()
     config_digest = _config_digest(parsed, host_alias_header)
     analysis_input_digest = _analysis_input_digest(
@@ -423,7 +686,7 @@ def _generate(args, parser, cfg_dir, *, symbol_roots=()):
         analysis_backend=analysis_backend,
         enable_hle=not args.no_hle,
         max_insns=args.max_insns,
-        max_nodes=args.max_nodes,
+        max_nodes=effective_max_nodes,
         shard_threshold_bytes=shard_threshold_bytes,
         shard_pc_span=shard_pc_span,
         module_id=args.module_id, module_prefix=args.module_prefix,
@@ -458,14 +721,74 @@ def _generate(args, parser, cfg_dir, *, symbol_roots=()):
             all_cfg_roots=args.cfg_roots,
             additional_roots=additional_roots,
             force_lle=profile_force_lle,
+            reloc_regions=auto_relocs,
             executable=native_path,
             max_insns=args.max_insns,
-            max_nodes=args.max_nodes,
+            max_nodes=effective_max_nodes,
             collect_source_reads=args.source_reads)
     except (OSError, RuntimeError, ValueError) as exc:
         parser.error(f"native analysis failed: {exc}")
     if native_output:
         print(native_output)
+    # Build-time static completeness check: fail with exact missing roots on any
+    # unresolved mapped-ROM static target (ignoring 0xFFFF sentinels and unmapped banks).
+    missing_static = []
+    seen_missing = set()
+    _rom_size = len(rom)
+    _is_hirom = getattr(rom, "mode", None) == "hirom" or getattr(rom, "is_hirom", False)
+    def _is_real_rom_pc(pc24: int) -> bool:
+        lo = pc24 & 0xFFFF
+        if lo == 0xFFFF:
+            return False
+        if not _is_hirom and lo < 0x8000:
+            return False
+        bank = (pc24 >> 16) & 0xFF
+        if _is_hirom:
+            if bank in (0x7E, 0x7F):
+                return False
+            off = ((bank & 0x3F) * 0x10000) + lo
+            return off < _rom_size
+        else:
+            if bank in (0x7E, 0x7F):
+                return False
+            off = ((bank & 0x7F) * 0x8000) + (lo - 0x8000)
+            return off < _rom_size
+
+    for node_key, node in manifest.nodes.items():
+        pc24 = node_key.pc24 & 0xFFFFFF
+        disp_str = str(getattr(node.disposition, "value", node.disposition)).lower()
+        reasons_list = list(getattr(node, "reasons", ()))
+        # Flag real ROM lle_only nodes that aren't structural data-as-code poison
+        _poison_tags = ("empty_decode", "structural_poison", "invalid_opcode", "decode_budget_exhausted")
+        if disp_str != "aot_eligible" and _is_real_rom_pc(pc24):
+            if not any(any(pt in str(r) for pt in _poison_tags) for r in reasons_list):
+                k = (pc24, node_key.m & 1, node_key.x & 1)
+                if k not in seen_missing:
+                    seen_missing.add(k)
+                    missing_static.append((pc24, node_key.m & 1, node_key.x & 1, f"disposition={disp_str} reasons={reasons_list}"))
+        for d in getattr(node, "demands", ()):
+            dkind = str(getattr(d.kind, "value", d.kind)).lower()
+            dres = str(getattr(d.resolution, "value", d.resolution)).lower()
+            if dkind in ("direct_call", "direct_tail_call", "direct_jump") and dres != "aot_exact":
+                tgt = getattr(d, "target", None)
+                if tgt is not None:
+                    tpc = tgt.pc24 & 0xFFFFFF
+                    if _is_real_rom_pc(tpc):
+                        # Only flag if the target node isn't simply poisoned data-as-code
+                        tnode = manifest.nodes.get(tgt)
+                        treasons = list(getattr(tnode, "reasons", ())) if tnode is not None else []
+                        if not any(any(pt in str(r) for pt in _poison_tags) for r in treasons):
+                            k = (tpc, tgt.m & 1, tgt.x & 1)
+                            if k not in seen_missing:
+                                seen_missing.add(k)
+                                missing_static.append((tpc, tgt.m & 1, tgt.x & 1, f"from 0x{getattr(d, 'site_pc24', 0):06X} ({dkind}, {dres})"))
+    if missing_static and not args.allow_incomplete:
+        import sys as _sys
+        print(f"v2_emit: ERROR: static completeness check failed ({len(missing_static)} unresolved static target(s)):", file=_sys.stderr)
+        for tpc, tm, tx, why in sorted(missing_static):
+            print(f"  func bank_{tpc >> 16:02X}_{tpc & 0xFFFF:04X} {tpc & 0xFFFF:04X} entry_mx:{tm},{tx}  # bank 0x{tpc >> 16:02X} ({why})", file=_sys.stderr)
+        return 1
+
     result = emit_program(
         rom=rom,
         parsed=parsed,
@@ -489,6 +812,8 @@ def _generate(args, parser, cfg_dir, *, symbol_roots=()):
         instruction_blocks=args.instruction_blocks,
         region_paced=args.region_paced,
         aot_resume=args.aot_resume,
+        pure_native=args.pure_native,
+        compact_resume=args.compact_resume,
         shard_threshold_bytes=shard_threshold_bytes,
         shard_pc_span=shard_pc_span,
         check_link_closure=not args.no_link_closure_check,
@@ -513,6 +838,24 @@ def _generate(args, parser, cfg_dir, *, symbol_roots=()):
     print(
         f"v2_emit: {result.emitted_banks} bank(s) emitted, "
         f"{result.reused_banks} reused in {elapsed:.2f}s")
+    if not args.no_secondary_overlays:
+        _emit_secondary_ram_overlays(
+            rom_path=Path(args.rom),
+            rom_bytes=rom,
+            cfg_dir=Path(args.cfg_dir),
+            out_dir=out_dir,
+            parsed=parsed,
+            args=args,
+        )
+    # Hard guard: verify emitted C/H files contain zero interp_tier_* fallback calls.
+    _interp_hits = []
+    for _gf in sorted(out_dir.glob("*.[ch]")):
+        if "interp_tier_" in _gf.read_text(encoding="utf-8", errors="ignore"):
+            _interp_hits.append(_gf.name)
+    if _interp_hits:
+        import sys as _sys
+        print(f"v2_emit: ERROR: emitted files still contain interp_tier_ calls: {_interp_hits}", file=_sys.stderr)
+        return 1
     print(f"v2_emit: atomically published {out_dir}")
     return 0
 

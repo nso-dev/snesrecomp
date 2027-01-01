@@ -63,6 +63,13 @@ class NameDecl:
 
 
 @dataclass
+class RamRomCopy:
+    pc24: int
+    rom_off: int
+    length: int
+
+
+@dataclass
 class RamRoutine:
     """A `ram_routine <pc24> <MmXn> <hexbytes>` line: a deterministic
     runtime-generated routine resident in WRAM ($7E/$7F) whose captured bytes
@@ -264,6 +271,8 @@ class BankCfg:
     force_variant_at: dict = field(default_factory=dict)
     # `ram_routine <pc24> <MmXn> <hexbytes>` directives — see RamRoutine.
     ram_routines: List[RamRoutine] = field(default_factory=list)
+    ram_rom_copies: List[RamRomCopy] = field(default_factory=list)
+    overlay_funcs: List[Tuple[int, int, int, int]] = field(default_factory=list)  # (rom_off, addr16, m, x)
 
 
 # Token regex helpers
@@ -1027,18 +1036,18 @@ def load_bank_cfg(path: str) -> BankCfg:
                         try:
                             mx_str = t[len('exit_mx:'):]
                             parts = mx_str.split(',')
-                            if len(parts) == 2:
+                            if len(tokens) == 2:
                                 exit_mx = (int(parts[0]) & 1,
-                                           int(parts[1]) & 1)
+                                           int(tokens[1]) & 1)
                         except (ValueError, IndexError):
                             pass
                     elif t.startswith('entry_mx:'):
                         try:
                             mx_str = t[len('entry_mx:'):]
                             parts = mx_str.split(',')
-                            if len(parts) == 2:
+                            if len(tokens) == 2:
                                 entry_m = int(parts[0]) & 1
-                                entry_x = int(parts[1]) & 1
+                                entry_x = int(tokens[1]) & 1
                         except (ValueError, IndexError):
                             pass
                     elif t.startswith('entry_s_offset:'):
@@ -1215,6 +1224,13 @@ def load_bank_cfg(path: str) -> BankCfg:
                 cfg.ram_routines.append(
                     RamRoutine(pc24=pc24, entry_m=mx[0], entry_x=mx[1],
                                data=data))
+                continue
+            if head == "ram_rom_copy" and len(tokens) == 4:
+                cfg.ram_rom_copies.append(RamRomCopy(pc24=int(tokens[1], 16), rom_off=int(tokens[2], 16), length=int(tokens[3], 16)))
+                continue
+            if head == "ram_overlay_func" and len(tokens) == 4:
+                _m, _x = (int(v) for v in tokens[3].split(","))
+                cfg.overlay_funcs.append((int(tokens[1], 16), int(tokens[2], 16), _m, _x))
                 continue
 
             # Anything else: silently ignore (v1-only directive or

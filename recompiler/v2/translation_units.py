@@ -10,13 +10,13 @@ from .atomic_output import write_if_changed
 
 
 _TOP_LEVEL_CPU_FN_RE = re.compile(
-    r"^(?:RecompReturn|void)\s+([A-Za-z_]\w*)\s*"
-    r"\(CpuState\s*\*cpu\)\s*\{", re.MULTILINE)
+    r"^(?:static\s+)?(?:RecompReturn|void)\s+([A-Za-z_]\w*)\s*"
+    r"\(CpuState\s*\*cpu(?:,\s*uint32\s+_entry)?\)\s*\{(?!\s*return\s+_grp_)", re.MULTILINE)
 _VARIANT_CALL_NAME_RE = re.compile(
     r"\b([A-Za-z_]\w*_M[01]X[01])\s*\(\s*cpu\s*\)")
 _VARIANT_SUFFIX_RE = re.compile(r"_M[01]X[01]$")
 _SYNTHETIC_BANK_FN_RE = re.compile(
-    r"^bank_([0-9A-Fa-f]{2})_([0-9A-Fa-f]{4})$")
+    r"^(?:bank|_grp)_([0-9A-Fa-f]{2})_([0-9A-Fa-f]{4})$")
 _FORWARD_DECL_MARKER = "/* Forward declarations for in-bank entries. */"
 
 
@@ -52,7 +52,7 @@ def split_bank_translation_units(
     bank &= 0xFF
     monolithic_name = f"bank{bank:02x}_v2.c"
     if (pc_span <= 0 or threshold_bytes < 0
-            or len(source.encode("utf-8")) < threshold_bytes):
+            or len(source.encode("utf-8")) < min(threshold_bytes, 700_000)):
         return {
             monolithic_name: _with_referenced_variant_declarations(source)
         }
@@ -90,21 +90,35 @@ def split_bank_translation_units(
     # shard indices anchored at $8000, and anchor banks with low-half entries
     # at $0000 so $0000-$7FFF functions shard evenly instead of collapsing into
     # part 0.
-    base_pc = 0x0000 if any(pc16 < 0x8000 for pc16, _ in entries) else 0x8000
-
-    chunks: dict[int, list[str]] = {}
-    for pc16, body in entries:
-        part = (pc16 - base_pc) // pc_span
-        chunks.setdefault(part, []).append(body)
+    # Size-balanced sharding (~700 KB per TU) so no single straggler TU
+    # stalls all other cores during parallel clang compilation.
+    _MAX_SHARD = 700_000
+    chunks: list[tuple[int, int, list[str]]] = []
+    cur_bodies: list[str] = []
+    cur_bytes = 0
+    cur_lo = 0xFFFF
+    cur_hi = 0
+    for pc16, body in sorted(entries, key=lambda x: x[0]):
+        blen = len(body)
+        if cur_bodies and cur_bytes + blen > _MAX_SHARD:
+            chunks.append((cur_lo, cur_hi, cur_bodies))
+            cur_bodies = []
+            cur_bytes = 0
+            cur_lo = 0xFFFF
+            cur_hi = 0
+        cur_bodies.append(body)
+        cur_bytes += blen
+        if pc16 < cur_lo: cur_lo = pc16
+        if pc16 > cur_hi: cur_hi = pc16
+    if cur_bodies:
+        chunks.append((cur_lo, cur_hi, cur_bodies))
 
     outputs: dict[str, str] = {}
-    for part, bodies in sorted(chunks.items()):
+    for part, (lo, hi, bodies) in enumerate(chunks):
         joined = "\n".join(bodies)
-        start = base_pc + part * pc_span
-        end = min(0xFFFF, start + pc_span - 1)
         part_header = (
             f"/* Split translation unit: bank ${bank:02X}, part {part:02X}; "
-            f"entry PCs ${start:04X}-${end:04X}. */\n")
+            f"entry PCs ${lo:04X}-${hi:04X}. */\n")
         outputs[f"bank{bank:02x}_part{part:02x}_v2.c"] = (
             include_preamble + '#include "generated_decls.h"\n\n'
             + part_header + "\n" + joined.rstrip() + "\n")

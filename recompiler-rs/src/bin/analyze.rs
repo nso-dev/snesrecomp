@@ -28,7 +28,7 @@ use snesrecomp_analyzer::source_reads;
 #[path = "analyze/source_certificate.rs"]
 mod source_certificate;
 use snesrecomp_analyzer::rom::{
-    addr_to_rom_offset, detect_rom_mapping, execution_mirror_bank as mirror_bank, is_rom_address,
+    addr_in_reloc_region, addr_to_rom_offset, detect_rom_mapping, execution_mirror_bank as mirror_bank, is_rom_address,
     load_rom, vector_table_offset, RelocRegion, RomMapping,
 };
 
@@ -560,7 +560,7 @@ fn load_inputs(cfg_dir: &Path, rom: &mut Vec<u8>, all_cfg_roots: bool) -> Result
         for entry in &cfg.entries {
             let pc24 = (bank << 16) | (entry.start & 0xFFFF);
             entries.entry(pc24).or_insert_with(|| entry.clone());
-            if all_cfg_roots {
+            if all_cfg_roots && entry.name.is_some() {
                 roots.insert(VariantKey::new(pc24, entry.entry_m, entry.entry_x));
                 if let Some(force_variants) = &entry.force_variants {
                     for &(m, x) in force_variants {
@@ -774,12 +774,13 @@ fn target_is_code(key: VariantKey, inputs: &Inputs, rom: &[u8], mapping: RomMapp
     }
     let bank = (key.pc24 >> 16) & 0xFF;
     let pc = key.pc24 & 0xFFFF;
-    if !is_rom_address(mapping, bank, pc) {
+    let in_reloc = addr_in_reloc_region(bank, pc, &inputs.reloc_regions).is_some();
+    if !in_reloc && !is_rom_address(mapping, bank, pc) {
         return false;
     }
-    let offset = addr_to_rom_offset(mapping, bank, pc, &[]);
+    let offset = addr_to_rom_offset(mapping, bank, pc, &inputs.reloc_regions);
     if !source_reads::available(rom, offset + 1)
-        || !source_reads::original_available(inputs.rom_image_size, offset + 1)
+        || (!in_reloc && !source_reads::original_available(inputs.rom_image_size, offset + 1))
     {
         return false;
     }
@@ -846,6 +847,124 @@ fn has_truncated_call_continuation(graph: &FunctionDecodeGraph) -> bool {
     })
 }
 
+fn quick_callee_mx_mask(
+    rom: &[u8],
+    mapping: RomMapping,
+    reloc: &[RelocRegion],
+    callee_pc24: u32,
+    in_m: u8,
+    in_x: u8,
+) -> u8 {
+    let bank = (callee_pc24 >> 16) & 0xFF;
+    let start_pc = callee_pc24 & 0xFFFF;
+    let caller_mask = 1u8 << (((in_m & 1) << 1) | (in_x & 1));
+    let mut ms: u8 = 1u8 << (in_m & 1);
+    let mut xs: u8 = 1u8 << (in_x & 1);
+    let mut visited: HashSet<(u32, u8, u8, u8)> = HashSet::new();
+    let mut work: Vec<(u32, u8, u8, u8)> = vec![(start_pc, in_m & 1, in_x & 1, 0u8)];
+    let mut steps = 0usize;
+    let mut entry_is_php = false;
+    while let Some((pc, m, x, depth)) = work.pop() {
+        if !visited.insert((pc, m, x, depth)) {
+            continue;
+        }
+        steps += 1;
+        if steps > 192 {
+            return if entry_is_php { caller_mask } else { 0x0Fu8 };
+        }
+        let in_reloc = addr_in_reloc_region(bank, pc, reloc).is_some();
+        if !in_reloc && !is_rom_address(mapping, bank, pc) {
+            continue;
+        }
+        let offset = addr_to_rom_offset(mapping, bank, pc, reloc);
+        if !source_reads::available(rom, offset + 1) {
+            continue;
+        }
+        let Some(insn) = snesrecomp_analyzer::insn::decode_insn(rom, offset, pc, bank, m, x) else {
+            continue;
+        };
+        if steps == 1 && insn.mnem == "PHP" {
+            entry_is_php = true;
+        }
+        let next_pc = (pc + insn.length as u32) & 0xFFFF;
+        match insn.mnem {
+            "PHP" => {
+                work.push((next_pc, m, x, depth.saturating_add(1).min(8)));
+            }
+            "PLP" => {
+                if depth > 0 {
+                    let nd = depth - 1;
+                    let (nm, nx) = if nd == 0 && entry_is_php { (in_m & 1, in_x & 1) } else { (m, x) };
+                    work.push((next_pc, nm, nx, nd));
+                } else {
+                    return 0x0Fu8;
+                }
+            }
+            "SEP" => {
+                let nm = if insn.operand & 0x20 != 0 { 1 } else { m };
+                let nx = if insn.operand & 0x10 != 0 { 1 } else { x };
+                if depth == 0 {
+                    ms |= 1u8 << nm;
+                    xs |= 1u8 << nx;
+                }
+                work.push((next_pc, nm, nx, depth));
+            }
+            "REP" => {
+                let nm = if insn.operand & 0x20 != 0 { 0 } else { m };
+                let nx = if insn.operand & 0x10 != 0 { 0 } else { x };
+                if depth == 0 {
+                    ms |= 1u8 << nm;
+                    xs |= 1u8 << nx;
+                }
+                work.push((next_pc, nm, nx, depth));
+            }
+            "RTS" | "RTL" | "RTI" | "BRK" | "STP" => {
+                if depth == 0 {
+                    ms |= 1u8 << m;
+                    xs |= 1u8 << x;
+                }
+            }
+            "BRA" | "BRL" => {
+                work.push((insn.operand & 0xFFFF, m, x, depth));
+            }
+            "BCC" | "BCS" | "BEQ" | "BMI" | "BNE" | "BPL" | "BVC" | "BVS" => {
+                work.push((next_pc, m, x, depth));
+                work.push((insn.operand & 0xFFFF, m, x, depth));
+            }
+            "JMP" => {
+                if insn.mode == Mode::Abs {
+                    work.push((insn.operand & 0xFFFF, m, x, depth));
+                } else if depth == 0 && !entry_is_php {
+                    return 0x0Fu8;
+                }
+            }
+            "JML" => {
+                if depth == 0 && !entry_is_php {
+                    return 0x0Fu8;
+                }
+            }
+            "JSR" | "JSL" => {
+                if depth == 0 && !entry_is_php {
+                    return 0x0Fu8;
+                }
+                work.push((next_pc, m, x, depth));
+            }
+            _ => {
+                work.push((next_pc, m, x, depth));
+            }
+        }
+    }
+    let mut mask = caller_mask;
+    for m in 0..2u8 {
+        if (ms & (1u8 << m)) == 0 { continue; }
+        for x in 0..2u8 {
+            if (xs & (1u8 << x)) == 0 { continue; }
+            mask |= 1u8 << ((m << 1) | x);
+        }
+    }
+    mask
+}
+
 fn summarize(
     key: VariantKey,
     graph: &FunctionDecodeGraph,
@@ -854,8 +973,11 @@ fn summarize(
     mapping: RomMapping,
     poisoned: &HashSet<(u32, u8, u8)>,
     unstable: bool,
-) -> NodeSummary {
+    quick_mx_cache: &mut HashMap<(u32, u8, u8), u8>,
+    seen_callees: Option<&HashSet<(u32, u8, u8)>>,
+) -> (NodeSummary, Vec<(u32, u8, u8)>) {
     let mut edges = BTreeSet::new();
+    let mut node_deferred: Vec<(u32, u8, u8)> = Vec::new();
     // Real BRK software-interrupt handlers (e.g. coroutine yield returning via RTI)
     // resume at PC+2 with P (and thus M/X) restored. Demand PC+2 as its own
     // function entry so post-BRK code is lifted without inlining across BRK.
@@ -892,17 +1014,50 @@ fn summarize(
 
     // Zero-interpreter runtime: a JSR/JSL whose callee publishes no exit
     // M/X ends the decoded body, and the generated code dispatches the
-    // continuation in the live widths, which may differ from the caller's.
-    // Demand that continuation in all four M/X modes.
+    // continuation in the live widths. Narrow the demanded continuation
+    // modes to the caller's M/X plus any mode the callee's reachable
+    // SEP/REP/PLP can produce; fall back to all 4 modes only when unknown
+    // (indirect call or unresolved indirect inside callee).
     for decoded in graph.insns() {
         let insn = &decoded.insn;
-        if !matches!(insn.mnem, "JSR" | "JSL") || !decoded.successors.is_empty() {
+        if !matches!(insn.mnem, "JSR" | "JSL")
+            || !decoded.successors.is_empty()
+            || insn.terminal_jsr
+            || insn.dispatch_entries.is_some()
+        {
             continue;
         }
         let site = insn.addr & 0xFFFFFF;
         let fall = (site & 0xFF0000) | (((site & 0xFFFF) + insn.length as u32) & 0xFFFF);
+        let mask: u8 = if insn.mode != Mode::IndirX {
+            let callee_pc24 = if insn.mnem == "JSL" {
+                insn.operand & 0xFFFFFF
+            } else {
+                (site & 0xFF0000) | (insn.operand & 0xFFFF)
+            };
+            let qk = (callee_pc24, insn.m_flag & 1, insn.x_flag & 1);
+            if seen_callees.is_some_and(|sc| !sc.contains(&qk)) {
+                node_deferred.push(qk);
+                continue;
+            }
+            *quick_mx_cache.entry(qk).or_insert_with(|| {
+                quick_callee_mx_mask(
+                    rom,
+                    mapping,
+                    &inputs.reloc_regions,
+                    callee_pc24,
+                    insn.m_flag & 1,
+                    insn.x_flag & 1,
+                )
+            })
+        } else {
+            0x0Fu8
+        };
         for m in 0..2u8 {
             for x in 0..2u8 {
+                if (mask & (1u8 << ((m << 1) | x))) == 0 {
+                    continue;
+                }
                 let target = VariantKey { pc24: fall, m, x };
                 if target_is_code(target, inputs, rom, mapping) {
                     edges.insert(DemandEdge {
@@ -1165,17 +1320,31 @@ fn summarize(
         }
         let site = decoded.insn.addr & 0xFFFFFF;
         let next_pc24 = (site & 0xFF0000) | (((site & 0xFFFF) + decoded.insn.length as u32) & 0xFFFF);
-        for m in 0..2u8 {
-            for x in 0..2u8 {
-                let target = VariantKey { pc24: next_pc24, m, x };
-                if target_is_code(target, inputs, rom, mapping) {
-                    edges.insert(DemandEdge {
-                        site_pc24: site,
-                        kind: "direct_tail_call",
-                        target: Some(target),
-                        resolution: "aot_exact",
-                        detail: String::new(),
-                    });
+        if let Some(&(pm, px)) = decoded.key.p_stack.last() {
+            // Matched PHP in this function: PLP restores (pm, px), not arbitrary modes.
+            let target = VariantKey { pc24: next_pc24, m: pm, x: px };
+            if target_is_code(target, inputs, rom, mapping) {
+                edges.insert(DemandEdge {
+                    site_pc24: site,
+                    kind: "direct_tail_call",
+                    target: Some(target),
+                    resolution: "aot_exact",
+                    detail: String::new(),
+                });
+            }
+        } else {
+            for m in 0..2u8 {
+                for x in 0..2u8 {
+                    let target = VariantKey { pc24: next_pc24, m, x };
+                    if target_is_code(target, inputs, rom, mapping) {
+                        edges.insert(DemandEdge {
+                            site_pc24: site,
+                            kind: "direct_tail_call",
+                            target: Some(target),
+                            resolution: "aot_exact",
+                            detail: String::new(),
+                        });
+                    }
                 }
             }
         }
@@ -1191,7 +1360,7 @@ fn summarize(
     } else {
         edges.into_iter().collect()
     };
-    NodeSummary {
+    (NodeSummary {
         key,
         disposition,
         instruction_count: graph.len(),
@@ -1199,7 +1368,7 @@ fn summarize(
         max_pc24: pcs.iter().copied().max().unwrap_or(key.pc24),
         demands,
         reasons: reasons.into_iter().collect(),
-    }
+    }, node_deferred)
 }
 
 fn discover_helpers(
@@ -1250,20 +1419,30 @@ fn discover_inline_args(
     let calls = graph.insns().iter().filter_map(|decoded| {
         let insn = &decoded.insn;
         let bank = (insn.addr >> 16) & 0xFF;
+        let cm = insn.m_flag & 1;
+        let cx = insn.x_flag & 1;
         if insn.mnem == "JSL" {
-            Some(insn.operand & 0xFFFFFF)
+            Some((insn.operand & 0xFFFFFF, Some((cm, cx))))
         } else if insn.mnem == "JSR" && insn.length == 3 {
-            Some((bank << 16) | (insn.operand & 0xFFFF))
+            Some(((bank << 16) | (insn.operand & 0xFFFF), Some((cm, cx))))
         } else {
             None
         }
     });
-    for target in std::iter::once(entry_pc24 & 0xFFFFFF).chain(calls) {
-        if known.contains_key(&target) || result.contains_key(&target) || !probed.insert(target) {
+    for (target, call_mx) in std::iter::once((entry_pc24 & 0xFFFFFF, None)).chain(calls) {
+        if known.contains_key(&target) || result.contains_key(&target) {
+            continue;
+        }
+        let probe_key = match call_mx {
+            Some((cm, cx)) => target | ((u32::from(cm) << 25) | (u32::from(cx) << 24) | (1u32 << 26)),
+            None => target,
+        };
+        if !probed.insert(probe_key) {
             continue;
         }
         let mut counts = BTreeSet::new();
         let mut probe_count = 0;
+        let mut matched_call_mx = false;
         for (m, x) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
             if let Some(count) = detect_inline_arg_bytes_with_barrier(
                 rom,
@@ -1277,10 +1456,13 @@ fn discover_inline_args(
                 if count != 0 {
                     counts.insert(count);
                     probe_count += 1;
+                    if call_mx == Some((m, x)) {
+                        matched_call_mx = true;
+                    }
                 }
             }
         }
-        if probe_count == 4 && counts.len() == 1 {
+        if counts.len() == 1 && (probe_count == 4 || matched_call_mx) {
             result.insert(target, i32::from(*counts.first().unwrap()));
         }
     }
@@ -1631,17 +1813,25 @@ fn discover_indirect_wram_targets(
             NodeSummary,
         ),
     >,
+    live_nodes: &BTreeMap<VariantKey, NodeSummary>,
     inputs: &Inputs,
     rom: &[u8],
     mapping: RomMapping,
     inline_args: &HashMap<u32, i32>,
     noreturn_inline_ptr24: &mut BTreeSet<u32>,
 ) -> BTreeSet<VariantKey> {
+    let summary_cache: HashMap<&VariantKey, &(Arc<FunctionDecodeGraph>, Vec<(u32, u32, u8, u8)>, bool, NodeSummary)> =
+        summary_cache.iter().filter(|(k, _)| live_nodes.contains_key(k)).collect();
     let mut found = BTreeSet::new();
     let mut watched: HashMap<u32, Vec<(u32, u8, u8)>> = HashMap::new();
+    let mut candidate_jmp_trampolines: HashMap<u32, Vec<(u32, u8, u8)>> = HashMap::new();
+    let mut jmp4c_slots: HashSet<u32> = HashSet::new();
+    let mut watched_indexed: HashMap<u32, Vec<(u32, u8, u8)>> = HashMap::new();
     let mut scratch_watched: HashMap<u32, Vec<(u32, u8, u8)>> = HashMap::new();
     // 24-bit JML [ptr] WRAM slots: ptr -> Vec<(m, x)> (target bank comes from writer bank / ptr+2).
     let mut watched_long: HashMap<u32, Vec<(u8, u8)>> = HashMap::new();
+    let mut watched_long_rtl: HashSet<u32> = HashSet::new();
+    let mut watched_long_dp_x: HashMap<u32, Vec<(u8, u8)>> = HashMap::new();
     // Register-argument indirect-call trampolines:
     //   ST{A,X,Y} slot ; LDX #slot ; JSR/JMP ($0000,X)
     let mut reg_trampolines: HashMap<u32, Vec<(char, u32, u8, u8)>> = HashMap::new();
@@ -1869,28 +2059,310 @@ fn discover_indirect_wram_targets(
         let mut last_x_rom_tbl: Option<(u32, u32, u32)> = None; // (bank, tbl, extra_off)
         let mut last_y_rom_tbl: Option<(u32, u32)> = None;      // (bank, tbl)
         let mut last_x_from_y_tbl: Option<(u32, u32, u32)> = None; // (bank, tbl, disp1)
+        let mut prev_lda_4c = false;
         for (idx, decoded) in insns.iter().enumerate() {
+            if decoded.insn.mnem == "LDA" && decoded.insn.mode == Mode::Imm {
+                prev_lda_4c = (decoded.insn.operand & 0xFF) == 0x4C;
+            } else if decoded.insn.mnem == "STA" && matches!(decoded.insn.mode, Mode::Dp | Mode::Abs) {
+                if prev_lda_4c {
+                    let dst = decoded.insn.operand & 0xFFFF;
+                    if dst >= 0x0010 && dst < 0x1FFD {
+                        jmp4c_slots.insert(dst);
+                    }
+                }
+                prev_lda_4c = false;
+            } else if !matches!(decoded.insn.mnem, "SEP" | "REP" | "NOP") {
+                prev_lda_4c = false;
+            }
             let insn = &decoded.insn;
-            if matches!(insn.mnem, "JMP" | "JML")
+            if insn.mnem == "JSR" && insn.mode == Mode::Abs && (insn.operand & 0xFFFF) >= 0x0010 && (insn.operand & 0xFFFF) < 0x1FFD {
+                // Low-WRAM JMP trampoline: JSR $00EC where $00EC = 0x4C, $00ED..$00EE = target.
+                // Only watch ptr+1 if the game actually writes 0x4C (JMP opcode) to ptr.
+                let jmp_slot = insn.operand & 0xFFFF;
+                let bank = (insn.addr >> 16) & 0xFF;
+                let w_entry = (bank, insn.m_flag & 1, insn.x_flag & 1);
+                let w_list = candidate_jmp_trampolines.entry(jmp_slot).or_default();
+                if !w_list.contains(&w_entry) { w_list.push(w_entry); }
+            }
+            if insn.mnem == "WAI" {
+                let next_pc = (insn.addr & 0xFF0000) | (insn.addr.wrapping_add(1) & 0xFFFF);
+                let cand = VariantKey::new(next_pc, insn.m_flag & 1, insn.x_flag & 1);
+                if target_is_code(cand, inputs, rom, mapping) {
+                    found.insert(cand);
+                }
+            }
+            if insn.mnem == "RTS" && idx >= 2
+                && insns[idx - 1].insn.mnem == "PHA"
+                && insns[idx - 2].insn.mnem == "LDA"
+                && matches!(insns[idx - 2].insn.mode, Mode::AbsX | Mode::AbsY | Mode::LongX)
+                && insns[idx - 2].insn.m_flag == 0
+            {
+                let li = &insns[idx - 2].insn;
+                let (tb, tbl) = if li.mode == Mode::LongX {
+                    ((li.operand >> 16) & 0xFF, li.operand & 0xFFFF)
+                } else {
+                    ((li.addr >> 16) & 0xFF, li.operand & 0xFFFF)
+                };
+                let jbank = (insn.addr >> 16) & 0xFF;
+                let jm = insn.m_flag & 1;
+                let jx = insn.x_flag & 1;
+                if tbl >= 0x8000 {
+                    let rts16 = insn.addr & 0xFFFF;
+                    let start_tbl = if tb == jbank && tbl <= rts16 && (rts16 - tbl) < 0x40 {
+                        rts16.wrapping_add(1) & 0xFFFF
+                    } else {
+                        tbl
+                    };
+                    let mut table_end: u32 = 0x10000;
+                    for ti in 0..64u32 {
+                        let ea = start_tbl.wrapping_add(ti * 2) & 0xFFFF;
+                        if ea >= table_end || (ti > 0 && ea < tbl) { break; }
+                        let (Some(lo), Some(hi)) = (
+                            rom_byte(rom, mapping, tb, ea),
+                            rom_byte(rom, mapping, tb, ea.wrapping_add(1) & 0xFFFF),
+                        ) else { break; };
+                        let target16 = (((hi as u32) << 8) | (lo as u32)).wrapping_add(1) & 0xFFFF;
+                        if target16 < 0x8000 || !is_rom_address(mapping, jbank, target16) {
+                            break;
+                        }
+                        let cand = VariantKey::new((jbank << 16) | target16, jm, jx);
+                        if !target_is_code(cand, inputs, rom, mapping) {
+                            break;
+                        }
+                        if tb == jbank && target16 > tbl && target16 < table_end {
+                            table_end = target16;
+                        }
+                        found.insert(cand);
+                    }
+                }
+            }
+            if insn.mnem == "RTL" && idx >= 4 {
+                // 24-bit RTL table: LDA tbl+2,X; PHA; ... LDA tbl+1,X; PHA; LDA tbl,X; PHA; RTL
+                // (e.g. Yoshi's Island $808158). Walk back up to 10 insns for 3 PHA'd indexed loads.
+                let mut pha_loads: Vec<(u32, u32)> = Vec::new();
+                let lo_idx = idx.saturating_sub(10);
+                let mut j = idx;
+                while j > lo_idx {
+                    j -= 1;
+                    let pi = &insns[j].insn;
+                    if pi.mnem == "PHA" && j > lo_idx {
+                        // Find nearest preceding LDA AbsX/LongX (allowing PHA/PLB/SEP/REP in between)
+                        let mut k = j;
+                        while k > lo_idx {
+                            k -= 1;
+                            let li = &insns[k].insn;
+                            if li.mnem == "LDA" && matches!(li.mode, Mode::AbsX | Mode::LongX) {
+                                let (tb, ta) = if li.mode == Mode::LongX {
+                                    ((li.operand >> 16) & 0xFF, li.operand & 0xFFFF)
+                                } else {
+                                    ((li.addr >> 16) & 0xFF, li.operand & 0xFFFF)
+                                };
+                                if ta >= 0x8000 {
+                                    pha_loads.push((tb, ta));
+                                }
+                                break;
+                            }
+                            if !matches!(li.mnem, "PHA" | "PLB" | "PHB" | "SEP" | "REP" | "NOP") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if pha_loads.len() >= 3 {
+                    let (tb0, ta0) = pha_loads[0]; // lo byte (pushed last)
+                    let (_tb1, ta1) = pha_loads[1]; // hi byte
+                    let (_tb2, ta2) = pha_loads[2]; // bank byte
+                    if ta1 == ((ta0 + 1) & 0xFFFF) && ta2 == ((ta0 + 2) & 0xFFFF) {
+                        let m = insn.m_flag & 1;
+                        let x = insn.x_flag & 1;
+                        for entry_i in 0..64u32 {
+                            let ea = ta0.wrapping_add(entry_i * 3) & 0xFFFF;
+                            let (Some(lo), Some(hi), Some(bk)) = (
+                                rom_byte(rom, mapping, tb0, ea),
+                                rom_byte(rom, mapping, tb0, ea.wrapping_add(1) & 0xFFFF),
+                                rom_byte(rom, mapping, tb0, ea.wrapping_add(2) & 0xFFFF),
+                            ) else { break; };
+                            let pc16 = (((hi as u32) << 8) | (lo as u32)).wrapping_add(1) & 0xFFFF;
+                            let pc24 = ((bk as u32) << 16) | pc16;
+                            if pc16 < 0x8000 || !is_rom_address(mapping, bk as u32, pc16) {
+                                break;
+                            }
+                            let cand = VariantKey::new(pc24, m, x);
+                            if !target_is_code(cand, inputs, rom, mapping) {
+                                break;
+                            }
+                            found.insert(cand);
+                        }
+                    }
+                }
+                // 24-bit DP/Abs RTL jump:
+                //   LDA slot+2 ; PHA ; ... ; LDA slot ; [DEC] ; PHA ; [SEP/REP] ; RTL
+                {
+                    let mut pha_idx = idx;
+                    while pha_idx > idx.saturating_sub(3) {
+                        pha_idx -= 1;
+                        if !matches!(insns[pha_idx].insn.mnem, "SEP" | "REP" | "NOP") {
+                            break;
+                        }
+                    }
+                    if pha_idx < idx && pha_idx >= 2 && insns[pha_idx].insn.mnem == "PHA" {
+                        let (has_dec, lda_idx) = if insns[pha_idx - 1].insn.mnem == "DEC"
+                            && insns[pha_idx - 1].insn.opcode == 0x3A
+                            && pha_idx >= 3
+                        {
+                            (true, pha_idx - 2)
+                        } else {
+                            (false, pha_idx - 1)
+                        };
+                        let lda_lo = &insns[lda_idx].insn;
+                        if lda_lo.mnem == "LDA"
+                            && matches!(lda_lo.mode, Mode::Dp | Mode::Abs)
+                            && lda_lo.m_flag == 0
+                        {
+                            let slot = if lda_lo.mode == Mode::Dp {
+                                lda_lo.operand & 0xFF
+                            } else {
+                                lda_lo.operand & 0xFFFF
+                            };
+                            if slot < 0x2000 {
+                                let want_bank = slot.wrapping_add(2) & 0xFFFF;
+                                let has_bank_push = insns[lda_idx.saturating_sub(8)..lda_idx]
+                                    .iter()
+                                    .any(|d| {
+                                        d.insn.mnem == "LDA"
+                                            && matches!(d.insn.mode, Mode::Dp | Mode::Abs)
+                                            && (if d.insn.mode == Mode::Dp {
+                                                d.insn.operand & 0xFF
+                                            } else {
+                                                d.insn.operand & 0xFFFF
+                                            }) == want_bank
+                                    });
+                                if has_bank_push {
+                                    if !has_dec {
+                                        watched_long_rtl.insert(slot);
+                                    }
+                                    let entry = (insn.m_flag & 1, insn.x_flag & 1);
+                                    let list = watched_long.entry(slot).or_default();
+                                    if !list.contains(&entry) {
+                                        list.push(entry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut matched_local_jmp_dp = false;
+            if insn.mnem == "JMP" && insn.mode == Mode::Indir && (insn.operand & 0xFFFF) < 0x8000 && idx >= 2 {
+                // Local jump table: LDA rom_tbl,X/Y ; [PLX/PLY/PHX/PHY]* ; STA dp ; [SEP/REP]* ; JMP (dp_or_wram)
+                let mut sta_idx = idx;
+                while sta_idx > idx.saturating_sub(4) {
+                    sta_idx -= 1;
+                    let pi = &insns[sta_idx].insn;
+                    if pi.mnem == "STA" && pi.mode == Mode::Dp && pi.m_flag == 0 {
+                        break;
+                    }
+                    if !matches!(pi.mnem, "SEP" | "REP" | "NOP") {
+                        sta_idx = idx;
+                        break;
+                    }
+                }
+                if sta_idx < idx && sta_idx >= 1 {
+                    let mut k = sta_idx;
+                    let lo_k = idx.saturating_sub(6);
+                    while k > lo_k {
+                        k -= 1;
+                        let li = &insns[k].insn;
+                        if li.mnem == "LDA" && matches!(li.mode, Mode::AbsX | Mode::AbsY | Mode::LongX) && li.m_flag == 0 {
+                            let (tb, tbl) = if li.mode == Mode::LongX {
+                                ((li.operand >> 16) & 0xFF, li.operand & 0xFFFF)
+                            } else {
+                                ((li.addr >> 16) & 0xFF, li.operand & 0xFFFF)
+                            };
+                            if tbl >= 0x8000 {
+                                let jbank = (insn.addr >> 16) & 0xFF;
+                                let jm = insn.m_flag & 1;
+                                let jx = insn.x_flag & 1;
+                                let mut table_end: u32 = 0x10000;
+                                for ti in 0..64u32 {
+                                    let ea = tbl.wrapping_add(ti * 2) & 0xFFFF;
+                                    if ea >= table_end || (ti > 0 && ea < tbl) { break; }
+                                    let (Some(lo), Some(hi)) = (
+                                        rom_byte(rom, mapping, tb, ea),
+                                        rom_byte(rom, mapping, tb, ea.wrapping_add(1) & 0xFFFF),
+                                    ) else { break; };
+                                    let target16 = ((hi as u32) << 8) | (lo as u32);
+                                    if target16 < 0x8000 || !is_rom_address(mapping, jbank, target16) {
+                                        break;
+                                    }
+                                    let cand = VariantKey::new((jbank << 16) | target16, jm, jx);
+                                    if !target_is_code(cand, inputs, rom, mapping) {
+                                        break;
+                                    }
+                                    if tb == jbank && target16 > tbl && target16 < table_end {
+                                        table_end = target16;
+                                    }
+                                    found.insert(cand);
+                                    matched_local_jmp_dp = true;
+                                }
+                            }
+                            break;
+                        }
+                        if !matches!(li.mnem, "PLX" | "PLY" | "PHX" | "PHY" | "NOP" | "REP" | "SEP") {
+                            break;
+                        }
+                    }
+                }
+            }
+            if insn.opcode == 0xDC && (insn.operand & 0xFFFF) < 0x2000 && idx >= 3 {
+                let ptr = insn.operand & 0xFFFF;
+                let mut lo_val: Option<u32> = None;
+                let mut bk_val: Option<u32> = None;
+                let mut cur_imm: Option<u32> = None;
+                for d in &insns[idx.saturating_sub(12)..idx] {
+                    let di = &d.insn;
+                    if di.mnem == "LDA" && di.mode == Mode::Imm {
+                        cur_imm = Some(di.operand & 0xFFFF);
+                    } else if di.mnem == "STA" && matches!(di.mode, Mode::Dp | Mode::Abs) {
+                        let dst = di.operand & 0xFFFF;
+                        if let Some(v) = cur_imm {
+                            if dst == ptr { lo_val = Some(v); }
+                            else if dst == ptr + 2 { bk_val = Some(v & 0xFF); }
+                        }
+                    }
+                }
+                if let (Some(addr16), Some(bk)) = (lo_val, bk_val) {
+                    let cand = VariantKey::new((bk << 16) | (addr16 & 0xFFFF), insn.m_flag & 1, insn.x_flag & 1);
+                    if target_is_code(cand, inputs, rom, mapping) {
+                        found.insert(cand);
+                    }
+                }
+            }
+            if matches!(insn.mnem, "JMP" | "JML" | "JSR")
                 && matches!(insn.mode, Mode::Indir | Mode::IndirX | Mode::IndirL)
                 && insn.dispatch_entries.is_none()
             {
                 let ptr = insn.operand & 0xFFFF;
                 if ptr < 0x2000 {
                     let bank = (insn.addr >> 16) & 0xFF;
-                    if insn.mode == Mode::IndirL {
+                    if insn.mode == Mode::IndirL || insn.opcode == 0xDC {
                         let entry = (insn.m_flag & 1, insn.x_flag & 1);
                         let list = watched_long.entry(ptr).or_default();
                         if !list.contains(&entry) {
                             list.push(entry);
                         }
-                    } else if insns.len() == 1 && insn.mnem == "JMP" && insn.mode == Mode::Indir && ptr == 0 {
-                        scratch_watched.entry(ptr).or_default().push((bank, insn.m_flag & 1, insn.x_flag & 1));
-                    } else {
-                        watched.entry(ptr).or_default().push((bank, insn.m_flag & 1, insn.x_flag & 1));
+                    } else if insn.mnem == "JMP" && insn.mode == Mode::Indir && ptr == 0 {
+                        let w_e = (bank, insn.m_flag & 1, insn.x_flag & 1);
+                        let w_l = scratch_watched.entry(ptr).or_default();
+                        if !w_l.contains(&w_e) { w_l.push(w_e); }
+                    } else if !matched_local_jmp_dp && (insn.mode != Mode::IndirX || ptr >= 0x0010) {
+                        let w_e = (bank, insn.m_flag & 1, insn.x_flag & 1);
+                        let w_l = watched.entry(ptr).or_default();
+                        if !w_l.contains(&w_e) { w_l.push(w_e); }
                     }
                 }
             }
+
             if matches!(insn.mnem, "JSR" | "JMP")
                 && insn.mode == Mode::IndirX
                 && insn.dispatch_entries.is_none()
@@ -1900,6 +2372,11 @@ fn discover_indirect_wram_targets(
                 let m = insn.m_flag & 1;
                 let x = insn.x_flag & 1;
                 if disp < 0x2000 {
+                    if disp >= 0x0010 {
+                        let wi_entry = (bank, m, x);
+                        let wi_list = watched_indexed.entry(disp).or_default();
+                        if !wi_list.contains(&wi_entry) { wi_list.push(wi_entry); }
+                    }
                     // Direct immediate ROM pointer / vtable: LDX #imm16 ; [PHY/PHX/PHA/NOP] ; JSR/JMP ($disp,X)
                     if let Some(xval) = last_x_imm16 {
                         if xval >= 0x8000 {
@@ -2270,6 +2747,410 @@ fn discover_indirect_wram_targets(
             }
         }
     }
+    // Indexed push-address-then-RTS coroutine/task dispatchers:
+    //   LDA dp[,X|Y] (16-bit) ; [DEC A] ; PHA ; [SEP/REP]* ; RTS
+    // (Capcom HiROM scheduler: LDA $32,X ; DEC A ; PHA ; SEP #$30 ; RTS)
+    for (_key, (graph, _, _, _)) in summary_cache.iter() {
+        let insns = graph.insns();
+        for (i, d) in insns.iter().enumerate() {
+            if d.insn.mnem != "RTS" {
+                continue;
+            }
+            let rts = &d.insn;
+            // Walk back up to 4 instructions past optional SEP/REP, then PHA, optional DEC A, then 16-bit LDA.
+            let mut k = i;
+            while k > 0 && matches!(insns[k - 1].insn.mnem, "SEP" | "REP" | "NOP") {
+                k -= 1;
+            }
+            if k == 0 || insns[k - 1].insn.mnem != "PHA" {
+                continue;
+            }
+            k -= 1;
+            let mut has_dec = false;
+            if k > 0 && insns[k - 1].insn.mnem == "DEC" && matches!(insns[k - 1].insn.mode, Mode::Acc | Mode::Imp) {
+                has_dec = true;
+                k -= 1;
+            }
+            if k == 0 {
+                continue;
+            }
+            let lda = &insns[k - 1].insn;
+            if lda.mnem == "LDA"
+                && lda.m_flag == 0
+                && matches!(lda.mode, Mode::Dp | Mode::DpX | Mode::DpY | Mode::Abs | Mode::AbsX | Mode::AbsY)
+            {
+                let lo = lda.operand & 0xFFFF;
+                if lo < 0x2000 {
+                    let bank = (rts.addr >> 16) & 0xFF;
+                    let is_dp = matches!(lda.mode, Mode::Dp | Mode::DpX | Mode::DpY);
+                    let entry = (lo, is_dp, bank, rts.m_flag & 1, rts.x_flag & 1, !has_dec);
+                    if !rts_watched.contains(&entry) {
+                        rts_watched.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    // 1-hop DP/WRAM copy propagation into rts_watched:
+    //   LDA src_dp/abs (16-bit) ; [non-clobber] ; STA dst_dp[,X|Y]/abs[,X|Y]
+    // so parameter slots (e.g. $2C -> $32,X in task spawners) are also watched.
+    let mut rts_spawners: HashSet<u32> = HashSet::new();
+    let mut rts_spawner_sites: Vec<u32> = Vec::new();
+    if !rts_watched.is_empty() {
+        let mut propagated = Vec::new();
+        for (key, (graph, _, _, _)) in summary_cache.iter() {
+            let insns = graph.insns();
+            let mut last_load: Option<(u32, bool, u32)> = None; // (slot, is_dp, bank)
+            for d in insns {
+                let insn = &d.insn;
+                if insn.mnem == "LDA" && insn.m_flag == 0 && matches!(insn.mode, Mode::Dp | Mode::Abs) {
+                    let s = insn.operand & 0xFFFF;
+                    if s < 0x2000 {
+                        last_load = Some((s, insn.mode == Mode::Dp, (insn.addr >> 16) & 0xFF));
+                    } else {
+                        last_load = None;
+                    }
+                } else if insn.mnem == "STA" && insn.m_flag == 0
+                    && matches!(insn.mode, Mode::DpX | Mode::DpY | Mode::AbsX | Mode::AbsY)
+                {
+                    if let Some((src_slot, src_is_dp, src_bank)) = last_load {
+                        let dst = insn.operand & 0xFFFF;
+                        if src_slot >= 0x10 {
+                            for &(slot, _is_dp, bank, m, x, add_one) in &rts_watched {
+                                if bank == src_bank && dst == slot && src_slot != slot {
+                                    let entry = (src_slot, src_is_dp, bank, m, x, add_one);
+                                    rts_spawners.insert(key.pc24 & 0xFFFFFF);
+                                    rts_spawner_sites.push(insn.addr & 0xFFFFFF);
+                                    if !rts_watched.contains(&entry) && !propagated.contains(&entry) {
+                                        propagated.push(entry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !matches!(insn.mnem, "NOP" | "LDX" | "LDY" | "TAX" | "TAY" | "INX" | "INY" | "DEX" | "DEY" | "PHX" | "PHY" | "SEP" | "REP") {
+                    last_load = None;
+                }
+            }
+        }
+        rts_watched.extend(propagated);
+    }
+
+    // PEI ($dp) ; RTS jump-pad dispatchers (e.g. Rare DKC2/DKC3 decompressor at $BB8000):
+    //   PEI ($dp) ; RTS where bank:$8000 (or bank:(hi<<8)) holds a 4-byte-stride `NOP ; JMP abs` pad.
+    for (_key, (graph, _, _, _)) in summary_cache.iter() {
+        let insns = graph.insns();
+        for i in 1..insns.len() {
+            if insns[i].insn.mnem == "RTS" && insns[i - 1].insn.mnem == "PEI" {
+                let bank = (insns[i].insn.addr >> 16) & 0xFF;
+                let m = insns[i].insn.m_flag & 1;
+                let x = insns[i].insn.x_flag & 1;
+                // Check for 4-byte-stride `EA 4C lo hi` jump pad at bank:$8000
+                if rom_byte(rom, mapping, bank, 0x8000) == Some(0xEA)
+                    && rom_byte(rom, mapping, bank, 0x8001) == Some(0x4C)
+                {
+                    for ti in 0..64u32 {
+                        let ea = 0x8000u32 + ti * 4;
+                        let off = if rom_byte(rom, mapping, bank, ea + 1) == Some(0x4C) {
+                            ea + 1
+                        } else if rom_byte(rom, mapping, bank, ea) == Some(0x4C) {
+                            ea
+                        } else {
+                            break;
+                        };
+                        let cand = VariantKey::new((bank << 16) | off, m, x);
+                        if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Coroutine/thread spawner ROM pointer table: LDA rom_tbl,X/Y (16-bit) ; PHK ; PHA
+    // (e.g. Sonic Wings $008214: LDA $80828A,X ; PHK ; PHA -> pushes 24-bit RTL entry pc-1)
+    for (_key, (graph, _, _, _)) in summary_cache.iter() {
+        let insns = graph.insns();
+        for i in 2..insns.len() {
+            if insns[i].insn.mnem == "PHA" && insns[i - 1].insn.mnem == "PHK" {
+                let li = &insns[i - 2].insn;
+                if li.mnem == "LDA" && li.m_flag == 0 && matches!(li.mode, Mode::AbsX | Mode::AbsY | Mode::LongX) {
+                    let (tb, tbl) = if li.mode == Mode::LongX {
+                        ((li.operand >> 16) & 0xFF, li.operand & 0xFFFF)
+                    } else {
+                        ((li.addr >> 16) & 0xFF, li.operand & 0xFFFF)
+                    };
+                    if tbl >= 0x8000 {
+                        let mut table_end: u32 = 0x10000;
+                        for ti in 0..32u32 {
+                            let ea = tbl.wrapping_add(ti * 2) & 0xFFFF;
+                            if ea >= table_end || (ti > 0 && ea < tbl) { break; }
+                            let (Some(lo), Some(hi)) = (
+                                rom_byte(rom, mapping, tb, ea),
+                                rom_byte(rom, mapping, tb, ea.wrapping_add(1) & 0xFFFF),
+                            ) else { break; };
+                            let raw = ((hi as u32) << 8) | (lo as u32);
+                            if raw == 0 && ti == 0 { continue; } // slot 0 dummy
+                            let t16 = raw.wrapping_add(1) & 0xFFFF;
+                            if t16 < 0x8000 || !is_rom_address(mapping, tb, t16) { break; }
+                            let cand = VariantKey::new((tb << 16) | t16, 0, 0);
+                            if !target_is_code(cand, inputs, rom, mapping) { break; }
+                            if t16 > tbl && t16 < table_end { table_end = t16; }
+                            found.insert(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3-byte 24-bit ROM pointer table copied byte-by-byte onto a thread stack:
+    //   LDA tbl+2,X ; ... ; LDA tbl+1,X ; ... ; LDA tbl,X (8-bit LongX/AbsX/AbsY, e.g. Darius Twin $808CE8)
+    for (_key, (graph, _, _, _)) in summary_cache.iter() {
+        let insns = graph.insns();
+        for i in 0..insns.len() {
+            let l2 = &insns[i].insn;
+            if l2.mnem != "LDA" || l2.m_flag != 1 || !matches!(l2.mode, Mode::LongX | Mode::AbsX | Mode::AbsY) {
+                continue;
+            }
+            let (tb, a2) = if l2.mode == Mode::LongX {
+                ((l2.operand >> 16) & 0xFF, l2.operand & 0xFFFF)
+            } else {
+                ((l2.addr >> 16) & 0xFF, l2.operand & 0xFFFF)
+            };
+            if a2 < 0x8002 { continue; }
+            let window = &insns[i + 1..(i + 12).min(insns.len())];
+            let has_a1 = window.iter().any(|d| d.insn.mnem == "LDA" && d.insn.m_flag == 1 && d.insn.mode == l2.mode && (d.insn.operand & 0xFFFF) == a2 - 1);
+            let has_a0 = window.iter().any(|d| d.insn.mnem == "LDA" && d.insn.m_flag == 1 && d.insn.mode == l2.mode && (d.insn.operand & 0xFFFF) == a2 - 2);
+            if has_a1 && has_a0 {
+                let tbl = a2 - 2;
+                for ti in 0..32u32 {
+                    let ea = tbl.wrapping_add(ti * 3) & 0xFFFF;
+                    let (Some(lo), Some(hi), Some(bk)) = (
+                        rom_byte(rom, mapping, tb, ea),
+                        rom_byte(rom, mapping, tb, ea.wrapping_add(1) & 0xFFFF),
+                        rom_byte(rom, mapping, tb, ea.wrapping_add(2) & 0xFFFF),
+                    ) else { break; };
+                    let raw = ((hi as u32) << 8) | (lo as u32);
+                    let b = bk as u32;
+                    if raw == 0x7FFF || raw < 0x7FFF || !is_rom_address(mapping, b, raw.wrapping_add(1) & 0xFFFF) { break; }
+                    let t16 = raw.wrapping_add(1) & 0xFFFF;
+                    let cand = VariantKey::new((b << 16) | t16, 0, 0);
+                    if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                }
+            }
+        }
+    }
+
+    // Cooperative TCS;...;RTL coroutine scheduler: when present, detect direct 24-bit
+    // entry-point writes `LDA #bk (8-bit); STA dp+2 ; ... ; LDA #pc16 (16-bit); STA dp`
+    // (e.g. Final Fight 2 $808B8C: LDA #$80; STA $FF; REP #$20; LDA #$8D02; STA $FD -> $808D03).
+    let has_tcs_rtl = summary_cache.values().any(|(graph, _, _, _)| {
+        let insns = graph.insns();
+        insns.iter().any(|d| d.insn.mnem == "TCS") && insns.iter().any(|d| d.insn.mnem == "RTL")
+    });
+    if has_tcs_rtl {
+        for (_key, (graph, _, _, _)) in summary_cache.iter() {
+            let insns = graph.insns();
+            let mut dp8: HashMap<u32, u32> = HashMap::new();
+            let mut dp16: HashMap<u32, u32> = HashMap::new();
+            let mut imm8: Option<u32> = None;
+            let mut imm16: Option<u32> = None;
+            for d in insns {
+                let insn = &d.insn;
+                match (insn.mnem, insn.mode) {
+                    ("LDA", Mode::Imm) if insn.m_flag == 1 => { imm8 = Some(insn.operand & 0xFF); imm16 = None; }
+                    ("LDA", Mode::Imm) if insn.m_flag == 0 => { imm16 = Some(insn.operand & 0xFFFF); imm8 = None; }
+                    ("STA", Mode::Dp) if insn.m_flag == 1 => {
+                        if let Some(v) = imm8 { dp8.insert(insn.operand & 0xFF, v); }
+                    }
+                    ("STA", Mode::Dp) if insn.m_flag == 0 => {
+                        let dst = insn.operand & 0xFF;
+                        if let Some(v) = imm16 {
+                            dp16.insert(dst, v);
+                            if let Some(&bk) = dp8.get(&(dst + 2)) {
+                                let t16 = v.wrapping_add(1) & 0xFFFF;
+                                if bk > 0 && t16 >= 0x8000 && is_rom_address(mapping, bk, t16) && (inputs.cfg_index.contains_key(&bk) || live_nodes.keys().any(|k| ((k.pc24 >> 16) & 0xFF) == bk)) {
+                                    let cand = VariantKey::new((bk << 16) | t16, 0, 0);
+                                    if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                                }
+                            }
+                        }
+                    }
+                    ("JSR" | "JSL" | "RTS" | "RTL" | "RTI" | "JMP", _) => { imm8 = None; imm16 = None; dp8.clear(); dp16.clear(); }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // JMP ($dp) immediately followed at pc+3 by a 4-byte-stride JML (0x5C) jump pad
+    // (e.g. Capcom Magical Quest Starring Mickey Mouse $0EFDFD -> $0EFE00: JML $018000, ...).
+    for (_key, (graph, _, _, _)) in summary_cache.iter() {
+        for d in graph.insns() {
+            let insn = &d.insn;
+            if insn.mnem == "JMP" && insn.mode == Mode::Indir && (insn.operand & 0xFFFF) < 0x2000 {
+                let bank = (insn.addr >> 16) & 0xFF;
+                let pad_start = (insn.addr & 0xFFFF).wrapping_add(3) & 0xFFFF;
+                if rom_byte(rom, mapping, bank, pad_start) == Some(0x5C) {
+                    let m = insn.m_flag & 1;
+                    let x = insn.x_flag & 1;
+                    for ti in 0..64u32 {
+                        let ea = pad_start.wrapping_add(ti * 4) & 0xFFFF;
+                        if ti > 0 && ea < pad_start { break; }
+                        if rom_byte(rom, mapping, bank, ea) != Some(0x5C) { break; }
+                        let cand = VariantKey::new((bank << 16) | ea, m, x);
+                        if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                    }
+                }
+            }
+        }
+    }
+
+    // PEA return-address / 24-bit coroutine spawner discovery:
+    //   (a) PEA $00BK ; PEA lo16 -> 24-bit RTL target (BK << 16) | (lo16 + 1) (e.g. Marvel Super Heroes)
+    //   (b) PEA lo16 ; [PEA ...]* ; BRA/JMP/JSR -> 16-bit RTS target (bank << 16) | (lo16 + 1) (e.g. DKC2/DKC3)
+    for (_key, (graph, _, _, _)) in summary_cache.iter() {
+        let insns = graph.insns();
+        let mut i = 0usize;
+        while i < insns.len() {
+            let di = &insns[i].insn;
+            if di.mnem == "PER" {
+                let v0 = di.operand & 0xFFFF;
+                let bank = (di.addr >> 16) & 0xFF;
+                let t16 = v0.wrapping_add(1) & 0xFFFF;
+                if t16 >= 0x0040 && is_rom_address(mapping, bank, t16) {
+                    for &(m, x) in &[(di.m_flag & 1, di.x_flag & 1), (0u8, 0u8)] {
+                        let cand = VariantKey::new((bank << 16) | t16, m, x);
+                        if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                    }
+                }
+            }
+            if di.mnem == "PEA" {
+                let v0 = di.operand & 0xFFFF;
+                // Pattern (a): PEA $00BK ; PEA lo16 [; PEA watched_long_slot]
+                if v0 > 0 && v0 <= 0xFF && i + 1 < insns.len() && insns[i + 1].insn.mnem == "PEA" {
+                    let v1 = insns[i + 1].insn.operand & 0xFFFF;
+                    if i + 2 < insns.len() && insns[i + 2].insn.mnem == "PEA" {
+                        let slot = insns[i + 2].insn.operand & 0xFFFF;
+                        if let Some(modes) = watched_long.get(&slot) {
+                            if is_rom_address(mapping, v0, v1) {
+                                for &(m, x) in modes {
+                                    let cand = VariantKey::new((v0 << 16) | v1, m, x);
+                                    if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                                }
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    let t16 = v1.wrapping_add(1) & 0xFFFF;
+                    if t16 >= 0x0040 && is_rom_address(mapping, v0, t16) && (inputs.cfg_index.contains_key(&v0) || live_nodes.keys().any(|k| ((k.pc24 >> 16) & 0xFF) == v0)) {
+                        for &(m, x) in &[(0u8, 0u8), (di.m_flag & 1, di.x_flag & 1)] {
+                            let cand = VariantKey::new((v0 << 16) | t16, m, x);
+                            if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                // Pattern (b): PEA lo16 (>= $8000) followed within 4 insns by BRA/BRL/JMP/JSR
+                if v0 >= 0x8000 && v0 < 0xFFFE {
+                    // Only treat PEA lo16 as an RTS return-address push when followed by a local
+                    // control transfer (BRA/BRL/JMP/JSR/RTS) BEFORE any JSL/JML (PEA before JSL
+                    // is a 16-bit stack argument, e.g. UMK3 Sculptured Software C-style calls).
+                    let mut has_jump = false;
+                    for nd in &insns[i + 1..(i + 6).min(insns.len())] {
+                        match nd.insn.mnem {
+                            "JSL" | "JML" => { has_jump = false; break; }
+                            "BRA" | "BRL" | "JMP" | "JSR" | "RTS" => { has_jump = true; break; }
+                            _ => {}
+                        }
+                    }
+                    if has_jump {
+                        let bank = (di.addr >> 16) & 0xFF;
+                        let t16 = v0.wrapping_add(1) & 0xFFFF;
+                        if is_rom_address(mapping, bank, t16) {
+                            for &(m, x) in &[(0u8, 0u8), (di.m_flag & 1, di.x_flag & 1)] {
+                                let cand = VariantKey::new((bank << 16) | t16, m, x);
+                                if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // JSL inline pointer-table dispatchers (e.g. SMW ExecutePtr $808674 / ExecutePtrLong $808690):
+    //   Helper pops JSL return address with PLA + STA dp, reads table with LDA [$dp],Y (0xB7),
+    //   and dispatches via JMP/JML. Entry size is 3 bytes if ADC appears (idx*3), else 2 bytes (idx*2).
+    let mut jsl_inline_tables: HashMap<u32, (u32, u8, u8)> = HashMap::new(); // helper_pc24 -> (stride, exit_m, exit_x)
+    for (key, (graph, _, _, _)) in summary_cache.iter() {
+        let insns = graph.insns();
+        if insns.len() < 8 || insns.len() > 36 { continue; }
+        let has_pla = insns.iter().any(|d| matches!(d.insn.mnem, "PLA" | "PLY" | "PLX"));
+        let indir_ly_pos = insns.iter().position(|d| d.insn.opcode == 0xB7 && d.insn.m_flag == 0);
+        let last_jmp = insns.iter().rev().find(|d| matches!(d.insn.mnem, "JMP" | "JML"));
+        if has_pla {
+            if let (Some(ly_idx), Some(jd)) = (indir_ly_pos, last_jmp) {
+                let is_3byte = insns[..ly_idx].iter().any(|d| d.insn.mnem == "ADC" && d.insn.m_flag == 0);
+                let stride = if is_3byte { 3u32 } else { 2u32 };
+                let hp = key.pc24 & 0xFFFFFF;
+                jsl_inline_tables.entry(hp).or_insert((stride, jd.insn.m_flag & 1, jd.insn.x_flag & 1));
+                if let Some(mp) = mirror_pc24(mapping, hp) {
+                    jsl_inline_tables.entry(mp).or_insert((stride, jd.insn.m_flag & 1, jd.insn.x_flag & 1));
+                }
+            }
+        }
+    }
+    if !jsl_inline_tables.is_empty() {
+        for (_key, (graph, _, _, _)) in summary_cache.iter() {
+            for d in graph.insns() {
+                let insn = &d.insn;
+                if insn.mnem == "JSL" && insn.mode == Mode::Long {
+                    let callee = insn.operand & 0xFFFFFF;
+                    if let Some(&(stride, em, ex)) = jsl_inline_tables.get(&callee) {
+                        let call_bank = (insn.addr >> 16) & 0xFF;
+                        let tbl_start = (insn.addr & 0xFFFF).wrapping_add(4) & 0xFFFF;
+                        let mut table_end: u32 = 0x10000;
+                        let mut consec_null = 0u32;
+                        for ti in 0..256u32 {
+                            let ea = tbl_start.wrapping_add(ti * stride) & 0xFFFF;
+                            if ea >= table_end || (ti > 0 && ea < tbl_start) { break; }
+                            let (Some(lo), Some(hi)) = (
+                                rom_byte(rom, mapping, call_bank, ea),
+                                rom_byte(rom, mapping, call_bank, ea.wrapping_add(1) & 0xFFFF),
+                            ) else { break; };
+                            let t16 = ((hi as u32) << 8) | (lo as u32);
+                            let tb = if stride == 3 {
+                                match rom_byte(rom, mapping, call_bank, ea.wrapping_add(2) & 0xFFFF) {
+                                    Some(b) => b as u32,
+                                    None => break,
+                                }
+                            } else {
+                                call_bank
+                            };
+                            if stride == 3 && t16 == 0 && tb == 0 { consec_null += 1; if consec_null > 16 { break; } continue; }
+                            consec_null = 0;
+                            if t16 < 0x8000 || !is_rom_address(mapping, tb, t16) { break; }
+                            let cand = VariantKey::new((tb << 16) | t16, em, ex);
+                            if !target_is_code(cand, inputs, rom, mapping) { break; }
+                            if (tb & 0x7F) == (call_bank & 0x7F) && t16 > tbl_start && t16 < table_end {
+                                table_end = t16;
+                            }
+                            found.insert(cand);
+                            // Also FastROM mirror (SMW $80FF94 ORs bank with $80 when < $7E)
+                            if tb < 0x7E {
+                                let fast_cand = VariantKey::new(((tb | 0x80) << 16) | t16, em, ex);
+                                if target_is_code(fast_cand, inputs, rom, mapping) { found.insert(fast_cand); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Inline-24-bit-pointer JSL coroutine spawners / chainers:
     //   Caller: JSL helper ; .db ... ; .dl target24
@@ -2408,7 +3289,7 @@ fn discover_indirect_wram_targets(
                             }
                         }
                     }
-                    ("JSR" | "JSL" | "RTS" | "RTL" | "RTI" | "JMP" | "BRA" | "BRL", _) => {
+                    ("JSR" | "JSL" | "RTS" | "RTL" | "RTI" | "JMP", _) => {
                         lx = None; ly = None; la = None;
                     }
                     _ => {}
@@ -2489,7 +3370,7 @@ fn discover_indirect_wram_targets(
                                 }
                             }
                         }
-                    } else if !matches!(insn.mnem, "REP" | "SEP" | "NOP" | "STZ" | "LDX" | "LDY" | "TAX" | "TAY" | "INX" | "INY" | "DEX" | "DEY") {
+                    } else if !matches!(insn.mnem, "REP" | "SEP" | "NOP" | "STZ" | "LDX" | "LDY" | "TAX" | "TAY" | "INX" | "INY" | "DEX" | "DEY" | "PHX" | "PHY" | "PLX" | "PLY") {
                         imm8 = None;
                     }
                 }
@@ -2590,32 +3471,96 @@ fn discover_indirect_wram_targets(
         }
     }
 
-    if watched.is_empty()
+    for (slot, entries) in candidate_jmp_trampolines {
+        if jmp4c_slots.contains(&slot) {
+            let list = watched.entry(slot + 1).or_default();
+            for e in entries {
+                if !list.contains(&e) { list.push(e); }
+            }
+        }
+    }
+        if watched.is_empty()
         && watched_long.is_empty()
         && vtable_watched.is_empty()
         && reg_trampolines.is_empty()
         && rts_watched.is_empty()
         && yield_helpers.is_empty()
         && inline_ptr24_trampolines.is_empty()
+        && watched_indexed.is_empty()
     {
         return found;
     }
 
+    // 1-hop DP copy propagation into watched (unindexed src >= 0x08) and watched_indexed (indexed struct slots)
+    if !watched.is_empty() {
+        let mut extra_w: Vec<(u32, (u32, u8, u8))> = Vec::new();
+        let mut extra_wi: Vec<(u32, (u32, u8, u8))> = Vec::new();
+        for (_key, (graph, _, _, _)) in summary_cache.iter() {
+            let insns = graph.insns();
+            for i in 1..insns.len() {
+                let st = &insns[i].insn;
+                if st.mnem == "STA" && matches!(st.mode, Mode::Dp | Mode::Abs) && st.m_flag == 0 {
+                    let dst = st.operand & 0xFFFF;
+                    if dst >= 0x0100 {
+                        if let Some(sites) = watched.get(&dst) {
+                            let mut k = i;
+                            let lo_k = i.saturating_sub(3);
+                            while k > lo_k {
+                                k -= 1;
+                                let ld = &insns[k].insn;
+                                if ld.mnem == "LDA" && ld.m_flag == 0 {
+                                    let src = ld.operand & 0xFFFF;
+                                    if matches!(ld.mode, Mode::Dp | Mode::Abs) {
+                                        if src >= 0x0100 && src < 0x2000 && src != dst {
+                                            for &site in sites { extra_w.push((src, site)); }
+                                        }
+                                    } else if matches!(ld.mode, Mode::DpX | Mode::DpY | Mode::AbsX | Mode::AbsY) {
+                                        if src >= 0x0100 && src < 0x2000 {
+                                            for &site in sites { extra_wi.push((src, site)); }
+                                        }
+                                    }
+                                    break;
+                                }
+                                if !matches!(ld.mnem, "BEQ" | "BNE" | "BPL" | "BMI" | "NOP" | "PHX" | "PLX" | "PHY" | "PLY") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (src, site) in extra_w {
+            let list = watched.entry(src).or_default();
+            if !list.contains(&site) { list.push(site); }
+        }
+        for (src, site) in extra_wi {
+            let list = watched_indexed.entry(src).or_default();
+            if !list.contains(&site) { list.push(site); }
+        }
+    }
+
     let mut store_helpers: HashMap<u32, Vec<u32>> = HashMap::new();
     for (key, (graph, _, _, _)) in summary_cache.iter() {
-        for decoded in graph.insns() {
+        let mut a_clobbered = false;
+        for (i, decoded) in graph.insns().iter().enumerate() {
             let insn = &decoded.insn;
             if insn.mnem == "STA"
                 && insn.m_flag == 0
                 && matches!(insn.mode, Mode::Dp | Mode::DpX | Mode::DpY | Mode::Abs | Mode::AbsX | Mode::AbsY)
             {
                 let dst = insn.operand & 0xFFFF;
-                if watched.contains_key(&dst) || watched_long.contains_key(&dst) || vtable_watched.contains_key(&dst) {
-                    let list = store_helpers.entry(key.pc24 & 0xFFFFFF).or_default();
-                    if !list.contains(&dst) {
-                        list.push(dst);
+                if watched.contains_key(&dst) || watched_indexed.contains_key(&dst) || watched_long.contains_key(&dst) || vtable_watched.contains_key(&dst) {
+                    let list = store_helpers.entry(insn.addr & 0xFFFFFF).or_default();
+                    if !list.contains(&dst) { list.push(dst); }
+                    if !a_clobbered && i < 6 {
+                        let list = store_helpers.entry(key.pc24 & 0xFFFFFF).or_default();
+                        if !list.contains(&dst) { list.push(dst); }
                     }
                 }
+            }
+            if !a_clobbered && !matches!(insn.mnem, "STA" | "STX" | "STY" | "STZ" | "PHP" | "PHX" | "PHY" | "PHB" | "PHD" | "PHK" | "PLB" | "PLD" | "SEP" | "REP" | "NOP" | "LDX" | "LDY" | "INX" | "INY" | "DEX" | "DEY" | "CPX" | "CPY" | "CMP" | "BIT" | "CLC" | "SEC" | "CLD" | "SED" | "CLI" | "SEI" | "CLV") {
+                a_clobbered = true;
             }
         }
     }
@@ -2632,14 +3577,16 @@ fn discover_indirect_wram_targets(
         any
     };
 
-    let emit_table_into_slot = |dst: u32, tbl_bank: u32, tbl_addr: u32, found: &mut BTreeSet<VariantKey>| {
+    let emit_table_into_slot = |dst: u32, tbl_bank: u32, tbl_addr: u32, allow_rts: bool, found: &mut BTreeSet<VariantKey>| {
         let has_vt = vtable_watched.contains_key(&dst);
         let has_w = watched.contains_key(&dst);
         let has_wl = watched_long.contains_key(&dst);
-        if !has_vt && !has_w && !has_wl {
+        let has_rts = allow_rts && rts_watched.iter().any(|&(slot, _, bank, _, _, _)| bank == tbl_bank && dst == slot);
+        if !has_vt && !has_w && !has_wl && !has_rts {
             return;
         }
-        for i in 0..64u32 {
+        let max_i = if has_rts && !has_vt && !has_w && !has_wl { 4u32 } else if has_vt { 128u32 } else { 64u32 };
+        for i in 0..max_i {
             let entry_addr = tbl_addr.wrapping_add(i * 2) & 0xFFFF;
             let (Some(lo), Some(hi)) = (
                 rom_byte(rom, mapping, tbl_bank, entry_addr),
@@ -2648,10 +3595,32 @@ fn discover_indirect_wram_targets(
                 break;
             };
             let val = ((hi as u32) << 8) | (lo as u32);
-            if val < 0x8000 {
+            if !has_rts && val < 0x8000 {
+                if has_vt && i < 8 { continue; }
+                break;
+            }
+            if has_rts && (val < 0x0040 || val >= 0xFFB0 || !is_rom_address(mapping, tbl_bank, val)) {
                 break;
             }
             let mut any_valid = false;
+            if has_rts {
+                for &(slot, _is_dp, bank, m, x, add_one) in &rts_watched {
+                    if bank == tbl_bank && dst == slot {
+                        let target16 = if add_one { val.wrapping_add(1) & 0xFFFF } else { val };
+                        if target16 >= 0x0040 && target16 < 0xFFB0 && is_rom_address(mapping, bank, target16) {
+                            let cand = VariantKey::new((bank << 16) | target16, m, x);
+                            if target_is_code(cand, inputs, rom, mapping) {
+                                found.insert(cand);
+                                any_valid = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if val < 0x8000 {
+                if !any_valid { break; }
+                continue;
+            }
             if let Some(sites) = watched.get(&dst) {
                 for &(bank, m, x) in sites {
                     let cand = VariantKey::new((bank << 16) | val, m, x);
@@ -2679,17 +3648,44 @@ fn discover_indirect_wram_targets(
         }
     };
 
+    if !watched_long.is_empty() {
+        for (_k, (graph, _, _, _)) in summary_cache.iter() {
+            let insns = graph.insns();
+            for d_wrap in insns {
+                let d = &d_wrap.insn;
+                if d.mnem == "LDA" && d.mode == Mode::DpX && d.m_flag == 0 {
+                    let dp = d.operand & 0xFF;
+                    let lo_pc = d.addr.wrapping_add(2);
+                    let hi_pc = d.addr.wrapping_add(6);
+                    for nj_wrap in insns {
+                        let nj = &nj_wrap.insn;
+                        if nj.addr >= lo_pc && nj.addr <= hi_pc && nj.mnem == "STA" && matches!(nj.mode, Mode::Dp | Mode::Abs) {
+                            let slot = if nj.mode == Mode::Dp { nj.operand & 0xFF } else { nj.operand & 0xFFFF };
+                            if let Some(modes) = watched_long.get(&slot) {
+                                let dst_modes = watched_long_dp_x.entry(dp).or_default();
+                                for &m_x in modes {
+                                    if !dst_modes.contains(&m_x) {
+                                        dst_modes.push(m_x);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (graph, _, _, _) in summary_cache.values() {
         let insns = graph.insns();
         let mut last_imm16: Option<u32> = None;
         let mut last_imm8: Option<u32> = None;
-        let mut last_rom_table: Option<(u32, u32)> = None;
+        let mut last_rom_table: Option<(u32, u32, Option<u32>)> = None;
         let mut last_x_imm16: Option<u32> = None;
         let mut last_y_imm16: Option<u32> = None;
         let mut last_x_imm8: Option<u8> = None;
         let mut last_y_imm8: Option<u8> = None;
         let mut byte_writes: HashMap<u32, u8> = HashMap::new();
-        for decoded in insns {
+        for (insn_idx, decoded) in insns.iter().enumerate() {
             let insn = &decoded.insn;
             match (insn.mnem, insn.mode) {
                 ("JSR" | "JSL", Mode::Abs | Mode::Long) => {
@@ -2801,9 +3797,33 @@ fn discover_indirect_wram_targets(
                     }
                     if let Some(val) = last_imm16 {
                         if val >= 0x8000 {
-                            if let Some(dsts) = store_helpers.get(&callee) {
+                            // Also check intra-function label target whose first insn is STA dp/abs
+                            if let Some(target_d) = insns.iter().find(|d| (d.insn.addr & 0xFFFFFF) == callee) {
+                                let ti = &target_d.insn;
+                                if ti.mnem == "STA" && ti.m_flag == 0 && matches!(ti.mode, Mode::Dp | Mode::Abs) {
+                                    let dst = ti.operand & 0xFFFF;
+                                    if let Some(sites) = watched.get(&dst) {
+                                        for &(bank, m, x) in sites {
+                                            let cand = VariantKey::new((bank << 16) | val, m, x);
+                                            if target_is_code(cand, inputs, rom, mapping) {
+                                                found.insert(cand);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(dsts) = store_helpers.get(&callee)
+                                .or_else(|| mirror_pc24(mapping, callee).and_then(|mp| store_helpers.get(&mp))) {
                                 let store_bank = (insn.addr >> 16) & 0xFF;
                                 for &dst in dsts {
+                                    if let Some(sites) = watched_indexed.get(&dst) {
+                                        for &(bank, m, x) in sites {
+                                            let cand = VariantKey::new((bank << 16) | val, m, x);
+                                            if target_is_code(cand, inputs, rom, mapping) {
+                                                found.insert(cand);
+                                            }
+                                        }
+                                    }
                                     if let Some(sites) = watched.get(&dst) {
                                         for &(bank, m, x) in sites {
                                             let cand = VariantKey::new((bank << 16) | val, m, x);
@@ -2825,10 +3845,10 @@ fn discover_indirect_wram_targets(
                             }
                         }
                     }
-                    if let Some((tb, ta)) = last_rom_table {
+                    if let Some((tb, ta, _tidx)) = last_rom_table {
                         if let Some(dsts) = store_helpers.get(&callee) {
                             for &dst in dsts {
-                                emit_table_into_slot(dst, tb, ta, &mut found);
+                                emit_table_into_slot(dst, tb, ta, false, &mut found);
                             }
                         }
                     }
@@ -2848,12 +3868,21 @@ fn discover_indirect_wram_targets(
                         last_imm16 = None;
                     }
                 }
-                ("LDA", Mode::AbsX | Mode::AbsY) if insn.m_flag == 0 => {
-                    let tbl = insn.operand & 0xFFFF;
+                ("LDA", Mode::AbsX | Mode::AbsY | Mode::LongX) if insn.m_flag == 0 => {
+                    let (tb, tbl) = if insn.mode == Mode::LongX {
+                        ((insn.operand >> 16) & 0xFF, insn.operand & 0xFFFF)
+                    } else {
+                        ((insn.addr >> 16) & 0xFF, insn.operand & 0xFFFF)
+                    };
+                    let idx_const = if matches!(insn.mode, Mode::AbsX | Mode::LongX) {
+                        last_x_imm16.or_else(|| last_x_imm8.map(|v| v as u32))
+                    } else {
+                        last_y_imm16.or_else(|| last_y_imm8.map(|v| v as u32))
+                    };
                     last_imm16 = None;
                     last_imm8 = None;
                     last_rom_table = if tbl >= 0x8000 {
-                        Some(((insn.addr >> 16) & 0xFF, tbl))
+                        Some((tb, tbl, idx_const))
                     } else {
                         None
                     };
@@ -2896,6 +3925,16 @@ fn discover_indirect_wram_targets(
                                     }
                                 }
                             }
+                            if matches!(insn.mode, Mode::DpX | Mode::DpY | Mode::AbsX | Mode::AbsY) {
+                                if let Some(sites) = watched_indexed.get(&dst) {
+                                    for &(bank, m, x) in sites {
+                                        let cand = VariantKey::new((bank << 16) | val, m, x);
+                                        if target_is_code(cand, inputs, rom, mapping) {
+                                            found.insert(cand);
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(modes) = watched_long.get(&dst) {
                                 for &(m, x) in modes {
                                     let cand = VariantKey::new((store_bank << 16) | val, m, x);
@@ -2911,12 +3950,47 @@ fn discover_indirect_wram_targets(
                 ("STA", Mode::Dp | Mode::DpX | Mode::DpY | Mode::Abs | Mode::AbsX | Mode::AbsY) => {
                     let dst = insn.operand & 0xFFFF;
                     if insn.m_flag == 0 {
-                        if let Some((tb, ta)) = last_rom_table {
-                            emit_table_into_slot(dst, tb, ta, &mut found);
+                        if let Some((tb, ta, tidx)) = last_rom_table {
+                            let next_calls_spawner = insns[insn_idx + 1..(insn_idx + 5).min(insns.len())].iter().any(|nd| {
+                                let ni = &nd.insn;
+                                matches!(ni.mnem, "JSR" | "JMP" | "JSL")
+                                    && match ni.mode {
+                                        Mode::Abs => {
+                                            let tgt = (ni.addr & 0xFF0000) | (ni.operand & 0xFFFF);
+                                            rts_spawners.contains(&tgt) || rts_spawner_sites.iter().any(|&sp| sp >= tgt && sp <= tgt + 32)
+                                        }
+                                        Mode::Long => {
+                                            let tgt = ni.operand & 0xFFFFFF;
+                                            rts_spawners.contains(&tgt) || rts_spawner_sites.iter().any(|&sp| sp >= tgt && sp <= tgt + 32)
+                                        }
+                                        _ => false,
+                                    }
+                            });
+                            if next_calls_spawner {
+                                if let Some(off) = tidx {
+                                    let ea = ta.wrapping_add(off) & 0xFFFF;
+                                    if let (Some(lo), Some(hi)) = (rom_byte(rom, mapping, tb, ea), rom_byte(rom, mapping, tb, ea.wrapping_add(1) & 0xFFFF)) {
+                                        let val = ((hi as u32) << 8) | (lo as u32);
+                                        for &(slot, _is_dp, bank, m, x, add_one) in &rts_watched {
+                                            if bank == tb && dst == slot {
+                                                let target16 = if add_one { val.wrapping_add(1) & 0xFFFF } else { val };
+                                                if target16 >= 0x0040 && target16 < 0xFFB0 && is_rom_address(mapping, bank, target16) {
+                                                    let cand = VariantKey::new((bank << 16) | target16, m, x);
+                                                    if target_is_code(cand, inputs, rom, mapping) {
+                                                        found.insert(cand);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                emit_table_into_slot(dst, tb, ta, false, &mut found);
+                            }
                         }
                         if let Some(val) = last_imm16 {
+                            let store_bank = (insn.addr >> 16) & 0xFF;
                             if val >= 0x8000 {
-                                let store_bank = (insn.addr >> 16) & 0xFF;
                                 if let Some(sites) = watched.get(&dst) {
                                     for &(bank, m, x) in sites {
                                         let cand = VariantKey::new((bank << 16) | val, m, x);
@@ -2925,25 +3999,71 @@ fn discover_indirect_wram_targets(
                                         }
                                     }
                                 }
+                                if matches!(insn.mode, Mode::DpX | Mode::DpY | Mode::AbsX | Mode::AbsY) {
+                                    if let Some(sites) = watched_indexed.get(&dst) {
+                                        for &(bank, m, x) in sites {
+                                            let cand = VariantKey::new((bank << 16) | val, m, x);
+                                            if target_is_code(cand, inputs, rom, mapping) {
+                                                found.insert(cand);
+                                            }
+                                        }
+                                    }
+                                }
+                                if insn.mode == Mode::DpX {
+                                    if let Some(modes) = watched_long_dp_x.get(&dst) {
+                                        let want_dp2 = (dst + 2) & 0xFF;
+                                        let mut explicit_bk: Option<u32> = None;
+                                        let mut seen_imm8: Option<u32> = None;
+                                        let mut nearby: Vec<&snesrecomp_analyzer::insn::Insn> = insns
+                                            .iter()
+                                            .map(|w| &w.insn)
+                                            .filter(|ki| ki.addr > insn.addr && ki.addr <= insn.addr + 12)
+                                            .collect();
+                                        nearby.sort_by_key(|ki| ki.addr);
+                                        for ki in nearby {
+                                            if ki.mnem == "LDA" && ki.mode == Mode::Imm && ki.m_flag == 1 {
+                                                seen_imm8 = Some(ki.operand & 0xFF);
+                                            } else if ki.mnem == "STA" && ki.mode == Mode::DpX && (ki.operand & 0xFF) == want_dp2 {
+                                                if let Some(bk) = seen_imm8 {
+                                                    explicit_bk = Some(bk);
+                                                }
+                                                break;
+                                            } else if matches!(ki.mnem, "JMP" | "JML" | "JSR" | "JSL" | "RTS" | "RTL") {
+                                                break;
+                                            }
+                                        }
+                                        let bk = explicit_bk.unwrap_or(store_bank);
+                                        if is_rom_address(mapping, bk, val) {
+                                            for &(m, x) in modes {
+                                                let cand = VariantKey::new((bk << 16) | val, m, x);
+                                                if target_is_code(cand, inputs, rom, mapping) {
+                                                    found.insert(cand);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Some(modes) = watched_long.get(&dst) {
+                                    let is_rtl = watched_long_rtl.contains(&dst);
                                     for &(m, x) in modes {
-                                        let cand = VariantKey::new((store_bank << 16) | val, m, x);
+                                        let v = if is_rtl { val.wrapping_add(1) & 0xFFFF } else { val };
+                                        let cand = VariantKey::new((store_bank << 16) | v, m, x);
                                         if target_is_code(cand, inputs, rom, mapping) {
                                             found.insert(cand);
                                         }
                                     }
                                 }
                                 emit_vtable_targets(dst, val, &mut found);
-                                for &(slot, is_dp, bank, m, x, add_one) in &rts_watched {
-                                    if store_bank == bank
-                                        && (dst == slot || (is_dp && slot < 0x10 && dst < 0x2000 && (dst & 0x0F) == slot))
-                                    {
-                                        let target16 = if add_one { val.wrapping_add(1) & 0xFFFF } else { val };
-                                        if target16 >= 0x8000 {
-                                            let cand = VariantKey::new((bank << 16) | target16, m, x);
-                                            if target_is_code(cand, inputs, rom, mapping) {
-                                                found.insert(cand);
-                                            }
+                            }
+                            for &(slot, is_dp, bank, m, x, add_one) in &rts_watched {
+                                if store_bank == bank
+                                    && (dst == slot || (is_dp && slot < 0x10 && dst < 0x2000 && (dst & 0x0F) == slot))
+                                {
+                                    let target16 = if add_one { val.wrapping_add(1) & 0xFFFF } else { val };
+                                    if target16 >= 0x0040 && is_rom_address(mapping, bank, target16) {
+                                        let cand = VariantKey::new((bank << 16) | target16, m, x);
+                                        if target_is_code(cand, inputs, rom, mapping) {
+                                            found.insert(cand);
                                         }
                                     }
                                 }
@@ -2999,7 +4119,7 @@ fn discover_indirect_wram_targets(
                                             && (base == slot || (is_dp && slot < 0x10 && base < 0x2000 && (base & 0x0F) == slot))
                                         {
                                             let target16 = if add_one { val.wrapping_add(1) & 0xFFFF } else { val };
-                                            if target16 >= 0x8000 {
+                                            if is_rom_address(mapping, bank, target16) {
                                                 let cand = VariantKey::new((bank << 16) | target16, m, x);
                                                 if target_is_code(cand, inputs, rom, mapping) {
                                                     found.insert(cand);
@@ -3012,7 +4132,81 @@ fn discover_indirect_wram_targets(
                         }
                     }
                 }
-                ("JSR" | "JSL" | "RTS" | "RTL" | "RTI" | "JMP" | "BRA" | "BRL", _) => {
+                ("JMP" | "JML", Mode::Abs | Mode::Long) => {
+                    let callee = if insn.mnem == "JML" {
+                        insn.operand & 0xFFFFFF
+                    } else {
+                        (insn.addr & 0xFF0000) | (insn.operand & 0xFFFF)
+                    };
+                    if let Some(val) = last_imm16 {
+                        if val >= 0x8000 {
+                            if let Some(dsts) = store_helpers.get(&callee) {
+                                let store_bank = (insn.addr >> 16) & 0xFF;
+                                for &dst in dsts {
+                                    if let Some(sites) = watched.get(&dst) {
+                                        for &(bank, m, x) in sites {
+                                            let cand = VariantKey::new((bank << 16) | val, m, x);
+                                            if target_is_code(cand, inputs, rom, mapping) {
+                                                found.insert(cand);
+                                            }
+                                        }
+                                    }
+                                    if let Some(modes) = watched_long.get(&dst) {
+                                        for &(m, x) in modes {
+                                            let cand = VariantKey::new((store_bank << 16) | val, m, x);
+                                            if target_is_code(cand, inputs, rom, mapping) {
+                                                found.insert(cand);
+                                            }
+                                        }
+                                    }
+                                    emit_vtable_targets(dst, val, &mut found);
+                                }
+                            }
+                        }
+                    }
+                    last_imm16 = None;
+                    last_imm8 = None;
+                    last_rom_table = None;
+                    last_x_imm16 = None;
+                    last_y_imm16 = None;
+                    last_x_imm8 = None;
+                    last_y_imm8 = None;
+                    byte_writes.clear();
+                }
+                ("BRA" | "BRL" | "BCC" | "BCS" | "BEQ" | "BNE" | "BPL" | "BMI", _) => {
+                    if let Some(val) = last_imm16 {
+                        if val >= 0x8000 {
+                            let tgt = (insn.addr & 0xFF0000) | (insn.operand & 0xFFFF);
+                            if let Some(target_d) = insns.iter().find(|d| (d.insn.addr & 0xFFFFFF) == tgt) {
+                                let ti = &target_d.insn;
+                                if ti.mnem == "STA" && ti.m_flag == 0 {
+                                    let dst = ti.operand & 0xFFFF;
+                                    if matches!(ti.mode, Mode::Dp | Mode::Abs) {
+                                        if let Some(sites) = watched.get(&dst) {
+                                            for &(bank, m, x) in sites {
+                                                let cand = VariantKey::new((bank << 16) | val, m, x);
+                                                if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                                            }
+                                        }
+                                    } else if matches!(ti.mode, Mode::DpX | Mode::DpY | Mode::AbsX | Mode::AbsY) {
+                                        if let Some(sites) = watched_indexed.get(&dst) {
+                                            for &(bank, m, x) in sites {
+                                                let cand = VariantKey::new((bank << 16) | val, m, x);
+                                                if target_is_code(cand, inputs, rom, mapping) { found.insert(cand); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matches!(insn.mnem, "BRA" | "BRL") {
+                        last_imm16 = None; last_imm8 = None; last_rom_table = None;
+                        last_x_imm16 = None; last_y_imm16 = None; last_x_imm8 = None; last_y_imm8 = None;
+                        byte_writes.clear();
+                    }
+                }
+                ("JSR" | "JSL" | "RTS" | "RTL" | "RTI" | "JMP", _) => {
                     last_imm16 = None;
                     last_imm8 = None;
                     last_rom_table = None;
@@ -3023,7 +4217,7 @@ fn discover_indirect_wram_targets(
                     byte_writes.clear();
                 }
                 _ => {
-                    if !matches!(insn.mnem, "REP" | "SEP" | "NOP" | "STZ" | "LDX" | "LDY" | "TAX" | "TAY" | "INX" | "INY" | "DEX" | "DEY") {
+                    if !matches!(insn.mnem, "REP" | "SEP" | "NOP" | "STZ" | "LDX" | "LDY" | "TAX" | "TAY" | "INX" | "INY" | "DEX" | "DEY" | "CPX" | "CPY" | "CMP") {
                         last_imm16 = None;
                         last_imm8 = None;
                         last_rom_table = None;
@@ -3037,6 +4231,14 @@ fn discover_indirect_wram_targets(
                 }
             }
         }
+    }
+    if matches!(mapping, RomMapping::HiRom | RomMapping::ExHiRom(_)) {
+        let live_banks: HashSet<u32> = live_nodes.keys().map(|k| (k.pc24 >> 16) & 0xFF).collect();
+        found.retain(|cand| {
+            let bk = (cand.pc24 >> 16) & 0xFF;
+            let is_hirom_data_bank = bk >= 0xC0 || (0x40..=0x7D).contains(&bk);
+            !is_hirom_data_bank || live_banks.contains(&bk)
+        });
     }
     found
 }
@@ -3081,12 +4283,21 @@ fn analyze_certified(
     let mut active_sets: HashMap<(u32, u8, u8), Vec<(u8, u8)>> = inputs.declared_exit_sets.clone();
     let mut unstable_exact = HashSet::new();
     let mut unstable_sets = HashSet::new();
+    let mut retract_counts: HashMap<(u32, u8, u8), u8> = HashMap::new();
     let mut poisoned = HashSet::new();
     let mut helpers: HashMap<u32, String> = HashMap::new();
     let mut inline_args = inputs.inline_skip.clone();
     let mut inline_arg_probes = HashSet::new();
     let mut extra_roots: BTreeSet<VariantKey> = BTreeSet::new();
     let mut cache = DecodeCache::new();
+    let mut probe_cache = DecodeCache::new();
+    let mut scanned_helpers: HashSet<usize> = HashSet::new();
+    let mut scanned_inline: HashSet<usize> = HashSet::new();
+    let mut eq_cache: HashMap<usize, ExitEquation> = HashMap::new();
+    let mut probe_eq_cache: HashMap<usize, (BTreeSet<(u8, u8)>, BTreeSet<(u32, u8, u8)>, BTreeSet<(u32, u8, u8)>)> = HashMap::new();
+    let mut quick_mx_cache: HashMap<(u32, u8, u8), u8> = HashMap::new();
+    let mut seen_callees: HashSet<(u32, u8, u8)> = HashSet::new();
+    let mut deferred_keys: HashSet<VariantKey> = HashSet::new();
     let mut summary_cache: HashMap<
         VariantKey,
         (
@@ -3099,10 +4310,24 @@ fn analyze_certified(
     let mut round_log = std::env::var("SNESRECOMP_NATIVE_ROUND_LOG")
         .ok()
         .map(|path| fs::File::create(path).expect("create analysis round log"));
+    let prof = std::env::var_os("SNESRECOMP_PROFILE").is_some();
+    let mut wram_passes = 0usize;
     for _round in 1..=128 {
+        let t_round = Instant::now();
+        let mut t_par = std::time::Duration::ZERO;
+        let mut t_seq = std::time::Duration::ZERO;
+        let mut t_probe = std::time::Duration::ZERO; let mut t_self = std::time::Duration::ZERO; let mut t_hlp = std::time::Duration::ZERO; let mut t_eq = std::time::Duration::ZERO;
+        let mut t_dec = std::time::Duration::ZERO;
+        let mut t_sum = std::time::Duration::ZERO;
+        let mut t_exit = std::time::Duration::ZERO;
+        let mut _n_batches = 0usize;
+        let mut _n_par_keys = 0usize;
         let mut pending = inputs.roots.clone();
         pending.extend(extra_roots.iter().copied());
         let mut nodes = BTreeMap::new();
+        let mut any_deferred = false;
+        let mut round_deferred_callees: Vec<(u32, u8, u8)> = Vec::new();
+        let prev_deferred = std::mem::take(&mut deferred_keys);
         let mut round_exact = BTreeMap::new();
         let mut round_sets = BTreeMap::new();
         let mut round_equations = BTreeMap::new();
@@ -3110,11 +4335,118 @@ fn analyze_certified(
         let before_helpers = helpers.clone();
         let before_inline_args = inline_args.clone();
 
-        while let Some(key) = pending.pop_first() {
-            if nodes.contains_key(&key) {
-                continue;
+        while !pending.is_empty() {
+            let batch: Vec<VariantKey> = std::mem::take(&mut pending)
+                .into_iter()
+                .filter(|k| !nodes.contains_key(k))
+                .collect();
+            if batch.is_empty() {
+                break;
             }
+            _n_batches += 1;
+            if batch.len() >= 16 {
+                _n_par_keys += batch.len();
+                let tp0 = Instant::now();
+                let nthreads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(batch.len());
+                let chunk = (batch.len() + nthreads - 1) / nthreads;
+                let cache_ref = &cache;
+                let probe_cache_ref = &probe_cache;
+                let helpers_ref = &helpers;
+                let active_exact_ref = &active_exact;
+                let active_sets_ref = &active_sets;
+                let inline_args_ref = &inline_args;
+                std::thread::scope(|s| {
+                    for slice in batch.chunks(chunk) {
+                        s.spawn(move || {
+                            for &key in slice {
+                                let bank = (key.pc24 >> 16) & 0xFF;
+                                let pc = key.pc24 & 0xFFFF;
+                                let mirror = mirror_bank(mapping, bank);
+                                let cfg = inputs
+                                    .cfg_index
+                                    .get(&bank)
+                                    .or_else(|| mirror.and_then(|m| inputs.cfg_index.get(&m)))
+                                    .map(|&i| &inputs.cfgs[i]);
+                                let entry = inputs
+                                    .entries
+                                    .get(&key.pc24)
+                                    .or_else(|| mirror_pc24(mapping, key.pc24).and_then(|p| inputs.entries.get(&p)));
+                                let end = entry.and_then(|entry| entry.end);
+                                let siblings = inputs
+                                    .sibling_entries
+                                    .get(&bank)
+                                    .or_else(|| mirror.and_then(|m| inputs.sibling_entries.get(&m)));
+                                let hle_pcs = inputs
+                                    .hle_entries
+                                    .get(&bank)
+                                    .or_else(|| mirror.and_then(|m| inputs.hle_entries.get(&m)));
+                                let inline_loops = cfg.map(|cfg| &cfg.inline_dispatch_loops);
+                                let env = DecodeEnv {
+                                    rom_mapping: mapping,
+                                    rom_image_size: Some(inputs.rom_image_size),
+                                    max_insns: Some(max_insns),
+                                    dispatch_helpers: Some(helpers_ref),
+                                    indirect_dispatch: Some(&inputs.indirect_dispatch),
+                                    hle_dispatch: Some(&inputs.hle_dispatch),
+                                    authority_bytes: Some(&inputs.authority_bytes),
+                                    authority_data: Some(&inputs.authority_data),
+                                    data_regions: Some(&inputs.data_regions),
+                                    callee_exit_mx: Some(active_exact_ref),
+                                    callee_exit_mx_modes: Some(active_sets_ref),
+                                    sibling_entry_pcs: siblings,
+                                    hle_entry_pcs: hle_pcs,
+                                    callee_inline_skip: Some(inline_args_ref),
+                                    callee_stack_args: Some(&inputs.stack_args),
+                                    inline_dispatch_loop_pcs: inline_loops,
+                                    terminal_jsr_sites: Some(&inputs.terminal_jsr_sites),
+                                    live_operand_sites: Some(&inputs.live_operand_sites),
+                                    mod_hook_sites: Some(&inputs.mod_hook_sites),
+                                    mod_hook_target_sites: Some(&inputs.mod_hook_target_sites),
+                                    brk_rti_sites: Some(&inputs.brk_rti_sites),
+                                    global_inline_skip: Some(inline_args_ref),
+                                    stop_on_unknown_callee_exit: true,
+                                    reloc_regions: Some(&inputs.reloc_regions),
+                                    ..Default::default()
+                                };
+                                if let Ok(g) = catch_unwind(AssertUnwindSafe(|| {
+                                    cache_ref.get_or_decode(rom, bank, pc, key.m, key.x, end, &env)
+                                })) {
+                                    if !g.unknown_callee_exit_sites.is_empty() && g.unresolved_indirects.is_empty() && g.suppressed_indirect_calls.is_empty() {
+                                        let probe_env = DecodeEnv {
+                                            stop_on_unknown_callee_exit: false,
+                                            ..env.clone()
+                                        };
+                                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                                            probe_cache_ref.get_or_decode(rom, bank, pc, key.m, key.x, end, &probe_env)
+                                        }));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                t_par += tp0.elapsed();
+            }
+            let ts0 = Instant::now();
+            let mut batch_iter = batch.into_iter();
+            while let Some(key) = batch_iter.next() {
+                if nodes.contains_key(&key) {
+                    continue;
+                }
             if nodes.len() >= max_nodes {
+                if std::env::var_os("SNESRECOMP_PROFILE").is_some() {
+                    let mut by_bank: BTreeMap<u32, usize> = BTreeMap::new();
+                    for k in nodes.keys() { let k: &VariantKey = k; *by_bank.entry((k.pc24 >> 16) & 0xFF).or_default() += 1; }
+                    let mut v: Vec<_> = by_bank.into_iter().collect();
+                    v.sort_by(|a, b| b.1.cmp(&a.1));
+                    eprintln!("[max_nodes] total={} top_banks={:?}", nodes.len(), &v[..v.len().min(12)]);
+                    eprintln!("[max_nodes] extra_roots={} round={_round}", extra_roots.len());
+                    let sample: Vec<String> = nodes.keys().take(20).map(|k| format!("${:06X}(m{}x{})", k.pc24, k.m, k.x)).collect();
+                    eprintln!("[max_nodes] sample_keys={:?}", sample);
+                }
                 return Err(format!("program analysis exceeded max_nodes={max_nodes}"));
             }
             let bank = (key.pc24 >> 16) & 0xFF;
@@ -3130,19 +4462,16 @@ fn analyze_certified(
                 .get(&key.pc24)
                 .or_else(|| mirror_pc24(mapping, key.pc24).and_then(|p| inputs.entries.get(&p)));
             let end = entry.and_then(|entry| entry.end);
-            let mut siblings = inputs
+            let siblings = inputs
                 .sibling_entries
                 .get(&bank)
-                .or_else(|| mirror.and_then(|m| inputs.sibling_entries.get(&m)))
-                .cloned()
-                .unwrap_or_default();
-            siblings.remove(&pc);
+                .or_else(|| mirror.and_then(|m| inputs.sibling_entries.get(&m)));
             let hle_pcs = inputs
                 .hle_entries
                 .get(&bank)
                 .or_else(|| mirror.and_then(|m| inputs.hle_entries.get(&m)));
             let inline_loops = cfg.map(|cfg| &cfg.inline_dispatch_loops);
-            let env = DecodeEnv {
+            let env_base = DecodeEnv {
                 rom_mapping: mapping,
                 rom_image_size: Some(inputs.rom_image_size),
                 max_insns: Some(max_insns),
@@ -3152,9 +4481,9 @@ fn analyze_certified(
                 authority_bytes: Some(&inputs.authority_bytes),
                 authority_data: Some(&inputs.authority_data),
                 data_regions: Some(&inputs.data_regions),
-                callee_exit_mx: Some(&active_exact),
-                callee_exit_mx_modes: Some(&active_sets),
-                sibling_entry_pcs: Some(&siblings),
+                callee_exit_mx: None,
+                callee_exit_mx_modes: None,
+                sibling_entry_pcs: siblings,
                 hle_entry_pcs: hle_pcs,
                 callee_inline_skip: Some(&inline_args),
                 callee_stack_args: Some(&inputs.stack_args),
@@ -3169,9 +4498,18 @@ fn analyze_certified(
                 reloc_regions: Some(&inputs.reloc_regions),
                 ..Default::default()
             };
-            let decoded = catch_unwind(AssertUnwindSafe(|| {
-                cache.get_or_decode_local(rom, bank, pc, key.m, key.x, end, &env)
-            }));
+            let td0 = Instant::now();
+            let decoded = {
+                let env = DecodeEnv {
+                    callee_exit_mx: Some(&active_exact),
+                    callee_exit_mx_modes: Some(&active_sets),
+                    ..env_base.clone()
+                };
+                catch_unwind(AssertUnwindSafe(|| {
+                    cache.get_or_decode_local(rom, bank, pc, key.m, key.x, end, &env)
+                }))
+            };
+            t_dec += td0.elapsed();
             let Ok(mut graph) = decoded else {
                 nodes.insert(
                     key,
@@ -3191,27 +4529,33 @@ fn analyze_certified(
             // fact from the outer rounds.  Bootstrap the SCC locally from
             // concrete non-recursive return paths; the M/X lattice has only
             // four elements, so six iterations is a conservative bound.
-            let self_keys: HashSet<(u32, u8, u8)> = [
-                Some((key.pc24, key.m, key.x)),
-                mirror_pc24(mapping, key.pc24).map(|pc24| (pc24, key.m, key.x)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
+            let tself0 = Instant::now(); let mirror_self = mirror_pc24(mapping, key.pc24);
             if !graph.unknown_callee_exit_sites.is_empty()
-                && graph
-                    .unknown_callee_exit_sites
-                    .iter()
-                    .all(|&(_, target, m, x)| self_keys.contains(&(target, m, x)))
+                && graph.unknown_callee_exit_sites.iter().all(|&(_, target, m, x)| {
+                    m == key.m && x == key.x && (target == key.pc24 || mirror_self == Some(target))
+                })
             {
-                let mut overlay_exact = active_exact.clone();
-                let mut overlay_sets = active_sets.clone();
+                let self_keys: HashSet<(u32, u8, u8)> = [
+                    Some((key.pc24, key.m, key.x)),
+                    mirror_self.map(|pc24| (pc24, key.m, key.x)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let saved_exact: Vec<((u32, u8, u8), Option<(u8, u8)>)> = self_keys
+                    .iter()
+                    .map(|&k| (k, active_exact.get(&k).copied()))
+                    .collect();
+                let saved_sets: Vec<((u32, u8, u8), Option<Vec<(u8, u8)>>)> = self_keys
+                    .iter()
+                    .map(|&k| (k, active_sets.get(&k).cloned()))
+                    .collect();
                 let mut previous: Option<Vec<(u8, u8)>> = None;
                 for _ in 0..6 {
                     let Some(mut modes) = analyze_function_exit_mx_modes_with_sets(
                         &graph,
-                        Some(&overlay_exact),
-                        Some(&overlay_sets),
+                        Some(&active_exact),
+                        Some(&active_sets),
                     ) else {
                         break;
                     };
@@ -3222,18 +4566,18 @@ fn analyze_certified(
                     }
                     previous = Some(modes.clone());
                     for self_key in &self_keys {
-                        overlay_exact.remove(self_key);
-                        overlay_sets.remove(self_key);
+                        active_exact.remove(self_key);
+                        active_sets.remove(self_key);
                         if modes.len() == 1 {
-                            overlay_exact.insert(*self_key, modes[0]);
+                            active_exact.insert(*self_key, modes[0]);
                         } else {
-                            overlay_sets.insert(*self_key, modes.clone());
+                            active_sets.insert(*self_key, modes.clone());
                         }
                     }
                     let self_env = DecodeEnv {
-                        callee_exit_mx: Some(&overlay_exact),
-                        callee_exit_mx_modes: Some(&overlay_sets),
-                        ..env.clone()
+                        callee_exit_mx: Some(&active_exact),
+                        callee_exit_mx_modes: Some(&active_sets),
+                        ..env_base.clone()
                     };
                     let candidate = catch_unwind(AssertUnwindSafe(|| {
                         decode_function(rom, bank, pc, key.m, key.x, end, &self_env)
@@ -3250,33 +4594,65 @@ fn analyze_certified(
                     }
                     graph = Arc::new(candidate);
                 }
+                for (k, v) in saved_exact {
+                    match v {
+                        Some(val) => { active_exact.insert(k, val); }
+                        None => { active_exact.remove(&k); }
+                    }
+                }
+                for (k, v) in saved_sets {
+                    match v {
+                        Some(val) => { active_sets.insert(k, val); }
+                        None => { active_sets.remove(&k); }
+                    }
+                }
             }
-            let additions =
-                discover_helpers(&graph, rom, mapping, &helpers, &inputs.mod_hook_barrier);
+            t_self += tself0.elapsed(); let thlp0 = Instant::now(); let gptr = Arc::as_ptr(&graph) as usize;
+            let additions = if scanned_helpers.insert(gptr) {
+                discover_helpers(&graph, rom, mapping, &helpers, &inputs.mod_hook_barrier)
+            } else {
+                HashMap::new()
+            };
             if !additions.is_empty() {
                 helpers.extend(additions);
                 cache = DecodeCache::new();
-                summary_cache.clear();
+                probe_cache = DecodeCache::new();
+                scanned_helpers.clear();
+                scanned_inline.clear();
+                eq_cache.clear();
+                probe_eq_cache.clear();
+                summary_cache.retain(|_, (_, unk, _, _)| unk.is_empty());
                 pending.insert(key);
-                continue;
+                pending.extend(batch_iter);
+                break;
             }
-            let inline_additions = discover_inline_args(
-                &graph,
-                key.pc24,
-                rom,
-                mapping,
-                &inline_args,
-                &mut inline_arg_probes,
-                &inputs.mod_hook_barrier,
-            );
+            let inline_additions = if scanned_inline.insert(gptr) {
+                discover_inline_args(
+                    &graph,
+                    key.pc24,
+                    rom,
+                    mapping,
+                    &inline_args,
+                    &mut inline_arg_probes,
+                    &inputs.mod_hook_barrier,
+                )
+            } else {
+                HashMap::new()
+            };
             if !inline_additions.is_empty() {
                 inline_args.extend(inline_additions);
                 cache = DecodeCache::new();
-                summary_cache.clear();
+                probe_cache = DecodeCache::new();
+                scanned_helpers.clear();
+                scanned_inline.clear();
+                eq_cache.clear();
+                probe_eq_cache.clear();
+                summary_cache.retain(|_, (_, unk, _, _)| unk.is_empty());
                 pending.insert(key);
-                continue;
+                pending.extend(batch_iter);
+                break;
             }
-            let unstable = unstable_exact.contains(&(key.pc24, key.m, key.x));
+            t_hlp += thlp0.elapsed(); let unstable = unstable_exact.contains(&(key.pc24, key.m, key.x));
             let relevant_unknown: Vec<_> = graph
                 .unknown_callee_exit_sites
                 .iter()
@@ -3290,14 +4666,16 @@ fn analyze_certified(
                 .collect();
             let summary = match summary_cache.get(&key) {
                 Some((cached_graph, cached_unknown, cached_unstable, summary))
-                    if Arc::ptr_eq(cached_graph, &graph)
+                    if !prev_deferred.contains(&key)
+                        && Arc::ptr_eq(cached_graph, &graph)
                         && cached_unknown == &relevant_unknown
                         && *cached_unstable == unstable =>
                 {
                     summary.clone()
                 }
                 _ => {
-                    let summary = summarize(key, &graph, inputs, rom, mapping, &poisoned, unstable);
+                    let ts_0 = Instant::now(); let (summary, node_def) = summarize(key, &graph, inputs, rom, mapping, &poisoned, unstable, &mut quick_mx_cache, Some(&seen_callees)); t_sum += ts_0.elapsed();
+                    if !node_def.is_empty() { any_deferred = true; deferred_keys.insert(key); round_deferred_callees.extend(node_def); }
                     summary_cache.insert(
                         key,
                         (
@@ -3325,32 +4703,40 @@ fn analyze_certified(
                 .any(|reason| reason == "structural_poison");
             let fact_key = (key.pc24, key.m, key.x);
             let graph_has_poison = false;
-            let graph_has_dynamic_unknown = !graph.unresolved_indirects.is_empty()
+            let teq0 = Instant::now(); let graph_has_dynamic_unknown = !graph.unresolved_indirects.is_empty()
                 || !graph.suppressed_indirect_calls.is_empty();
             if !structural_poison && !graph_has_poison && !graph_has_dynamic_unknown {
                 if !analysis_unknown {
-                    let (local_modes, dependencies) = function_exit_mx_equation(&graph);
-                    round_equations.insert(
-                        key,
+                    let eq = eq_cache.entry(gptr).or_insert_with(|| {
+                        let (local_modes, dependencies) = function_exit_mx_equation(&graph);
                         ExitEquation {
                             local_modes: local_modes.into_iter().collect(),
                             dependencies: dependencies.into_iter().collect(),
                             assumptions: BTreeSet::new(),
                             noreturn_requirements: truncated_noreturn_requirements(&graph),
-                        },
-                    );
+                        }
+                    }).clone();
+                    round_equations.insert(key, eq);
                 } else {
                     let probe_env = DecodeEnv {
+                        callee_exit_mx: Some(&active_exact),
+                        callee_exit_mx_modes: Some(&active_sets),
                         stop_on_unknown_callee_exit: false,
-                        ..env.clone()
+                        ..env_base.clone()
                     };
+                    let tpr0 = Instant::now();
                     let probe = catch_unwind(AssertUnwindSafe(|| {
-                        decode_function(rom, bank, pc, key.m, key.x, end, &probe_env)
+                        probe_cache.get_or_decode_local(rom, bank, pc, key.m, key.x, end, &probe_env)
                     }));
+                    t_probe += tpr0.elapsed();
                     if let Ok(probe) = probe {
                         let probe_has_poison = false;
                         if !probe_has_poison && !probe.authority_conflict {
-                            let (local_modes, dependencies) = function_exit_mx_equation(&probe);
+                            let pptr = Arc::as_ptr(&probe) as usize;
+                            let (local_modes, dependencies, noreturn_requirements) = probe_eq_cache.entry(pptr).or_insert_with(|| {
+                                let (lm, deps) = function_exit_mx_equation(&probe);
+                                (lm.into_iter().collect(), deps.into_iter().collect(), truncated_noreturn_requirements(&probe))
+                            }).clone();
                             let assumptions = graph
                                 .unknown_callee_exit_sites
                                 .iter()
@@ -3361,37 +4747,79 @@ fn analyze_certified(
                             round_equations.insert(
                                 key,
                                 ExitEquation {
-                                    local_modes: local_modes.into_iter().collect(),
-                                    dependencies: dependencies.into_iter().collect(),
+                                    local_modes,
+                                    dependencies,
                                     assumptions,
-                                    noreturn_requirements: truncated_noreturn_requirements(&probe),
+                                    noreturn_requirements,
                                 },
                             );
                         }
                     }
                 }
             }
+            t_eq += teq0.elapsed();
             if !analysis_unknown
                 && !structural_poison
                 && !unstable_exact.contains(&fact_key)
                 && !inputs.declared_exit_modes.contains_key(&fact_key)
             {
-                let (m, x) = analyze_function_exit_mx(&graph, Some(&active_exact));
-                if let (Some(m), Some(x)) = (m, x) {
-                    round_exact.insert(fact_key, (m & 1, x & 1));
-                } else if !unstable_sets.contains(&fact_key) {
-                    if let Some(mut modes) = analyze_function_exit_mx_modes_with_sets(
-                        &graph,
-                        Some(&active_exact),
-                        Some(&active_sets),
-                    ) {
-                        modes.sort();
-                        modes.dedup();
-                        if modes.len() != 1 {
-                            round_sets.insert(fact_key, modes);
+                let leaf_done = if !graph_has_dynamic_unknown {
+                    if let Some(eq) = eq_cache.get(&gptr) {
+                        if eq.noreturn_requirements.is_empty() {
+                            let mut all_resolved = true;
+                            let mut modes: Vec<(u8, u8)> = eq.local_modes.iter().map(|&(m, x)| (m & 1, x & 1)).collect();
+                            for dep in &eq.dependencies {
+                                if let Some(&(dm, dx)) = active_exact.get(dep)
+                                    .or_else(|| mirror_pc24(mapping, dep.0).and_then(|mp| active_exact.get(&(mp, dep.1, dep.2))))
+                                {
+                                    modes.push((dm & 1, dx & 1));
+                                } else if let Some(dset) = active_sets.get(dep)
+                                    .or_else(|| mirror_pc24(mapping, dep.0).and_then(|mp| active_sets.get(&(mp, dep.1, dep.2))))
+                                {
+                                    for &(dm, dx) in dset { modes.push((dm & 1, dx & 1)); }
+                                } else {
+                                    all_resolved = false;
+                                    break;
+                                }
+                            }
+                            if all_resolved {
+                                modes.sort();
+                                modes.dedup();
+                                if modes.len() == 1 {
+                                    round_exact.insert(fact_key, modes[0]);
+                                } else if !modes.is_empty() && !unstable_sets.contains(&fact_key) {
+                                    round_sets.insert(fact_key, modes);
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let te0 = Instant::now(); if !leaf_done {
+                    let (m, x) = analyze_function_exit_mx(&graph, Some(&active_exact));
+                    if let (Some(m), Some(x)) = (m, x) {
+                        round_exact.insert(fact_key, (m & 1, x & 1));
+                    } else if !unstable_sets.contains(&fact_key) {
+                        if let Some(mut modes) = analyze_function_exit_mx_modes_with_sets(
+                            &graph,
+                            Some(&active_exact),
+                            Some(&active_sets),
+                        ) {
+                            modes.sort();
+                            modes.dedup();
+                            if modes.len() != 1 {
+                                round_sets.insert(fact_key, modes);
+                            }
                         }
                     }
                 }
+                t_exit += te0.elapsed();
             }
             for edge in &summary.demands {
                 if edge.resolution == "aot_exact" {
@@ -3405,6 +4833,9 @@ fn analyze_certified(
             nodes.insert(key, summary);
         }
 
+            t_seq += ts0.elapsed();
+        }
+        let tscc0 = Instant::now();
         let recursive_solutions =
             solve_exit_equation_sccs(mapping, &round_equations, &active_exact, &active_sets);
         let mut recursive_solution_keys = HashSet::new();
@@ -3524,21 +4955,44 @@ fn analyze_certified(
                 && ((truncated && !recursive_solution_keys.contains(&fact_key))
                     || (unresolved && !recursive_solution_keys.contains(&fact_key)))
             {
-                next_exact.remove(&fact_key);
-                next_sets.remove(&fact_key);
+                let rem_e = next_exact.remove(&fact_key).is_some();
+                let rem_s = next_sets.remove(&fact_key).is_some();
+                if rem_e || rem_s {
+                    let c = retract_counts.entry(fact_key).or_insert(0);
+                    *c = c.saturating_add(1);
+                    if *c >= 2 {
+                        if rem_e { unstable_exact.insert(fact_key); }
+                        if rem_s { unstable_sets.insert(fact_key); }
+                    }
+                }
             }
         }
         let before_extra_roots_len = extra_roots.len();
         let mut noreturn_inline_ptr24: BTreeSet<u32> = BTreeSet::new();
-        let discovered_wram = discover_indirect_wram_targets(
-            &summary_cache,
-            inputs,
-            rom,
-            mapping,
-            &inline_args,
-            &mut noreturn_inline_ptr24,
-        );
-        extra_roots.extend(discovered_wram);
+        let t_scc = tscc0.elapsed();
+        let tw0 = Instant::now();
+        for k in nodes.keys() {
+            seen_callees.insert((k.pc24, k.m, k.x));
+        }
+        for qk in round_deferred_callees {
+            seen_callees.insert(qk);
+        }
+        let allow_wram = !any_deferred && next_exact == active_exact && next_sets == active_sets
+            && !(wram_passes >= 1 && nodes.len() >= 12_000) && nodes.len() < 60_000;
+        if allow_wram {
+            wram_passes += 1;
+            let discovered_wram = discover_indirect_wram_targets(
+                &summary_cache,
+                &nodes,
+                inputs,
+                rom,
+                mapping,
+                &inline_args,
+                &mut noreturn_inline_ptr24,
+            );
+            extra_roots.extend(discovered_wram);
+        }
+        let after_wram_len = extra_roots.len();
         for &pc in &noreturn_inline_ptr24 {
             for (m, x) in [(0u8, 0u8), (0, 1), (1, 0), (1, 1)] {
                 let fact_key = (pc, m, x);
@@ -3550,8 +5004,10 @@ fn analyze_certified(
                 }
             }
         }
-        let entry_pcs: HashSet<u32> = summary_cache.keys().map(|k| k.pc24 & 0xFFFFFF).collect();
-        for (fn_key, (graph, _, _, _)) in &summary_cache {
+        if allow_wram {
+        let entry_pcs: HashSet<u32> = nodes.keys().map(|k| k.pc24 & 0xFFFFFF).collect();
+        for fn_key in nodes.keys() {
+            let Some((graph, _, _, _)) = summary_cache.get(fn_key) else { continue; };
             let fn_pc = fn_key.pc24 & 0xFFFFFF;
             for decoded in graph.insns() {
                 let dpc = decoded.key.pc & 0xFFFFFF;
@@ -3572,12 +5028,21 @@ fn analyze_certified(
                 }
             }
         }
-        let stable = next_exact == active_exact
+        }
+        let stable = !any_deferred
+            && next_exact == active_exact
             && next_sets == active_sets
             && before_poisoned == poisoned
             && before_helpers == helpers
             && before_inline_args == inline_args
             && before_extra_roots_len == extra_roots.len();
+        let t_wram = tw0.elapsed();
+        if prof {
+            eprintln!(
+                "[prof] round={_round} nodes={} total={:.2}s par={:.2}s seq={:.2}s (eq={:.2}s exit={:.2}s) scc={:.2}s wram={:.2}s (+wram={} +epc={})",
+                nodes.len(), t_round.elapsed().as_secs_f64(), t_par.as_secs_f64(), t_seq.as_secs_f64(), t_eq.as_secs_f64(), t_exit.as_secs_f64(), t_scc.as_secs_f64(), t_wram.as_secs_f64(), after_wram_len - before_extra_roots_len, extra_roots.len() - after_wram_len
+            );
+        }
         if let Some(log) = round_log.as_mut() {
             let keys: BTreeSet<_> = active_exact
                 .keys()
@@ -3780,6 +5245,16 @@ fn parse_pc24(value: &str, flag: &str) -> Result<u32, String> {
 }
 
 fn main() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info.payload().downcast_ref::<&str>().copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("");
+        if msg.contains("v2 decoder exceeded max_insns") || msg == "cached_decode_budget_exhausted" {
+            return;
+        }
+        default_hook(info);
+    }));
     let args: Vec<String> = std::env::args().collect();
     let rom_path = arg_value(&args, "--rom").expect("--rom required");
     let cfg_dir = arg_value(&args, "--cfg-dir").expect("--cfg-dir required");
@@ -3832,6 +5307,19 @@ fn main() {
             inputs.force_lle.insert(mirror);
         }
     }
+    for value in arg_values(&args, "--reloc")
+        .into_iter()
+        .chain(arg_file_values(&args, "--reloc-file"))
+    {
+        let parts: Vec<_> = value.split(':').collect();
+        assert_eq!(parts.len(), 3, "invalid --reloc {value:?}; expected PC24:LEN:ROMOFF");
+        let pc24 = u32::from_str_radix(parts[0], 16).expect("parse --reloc pc24") & 0xFFFFFF;
+        let len = usize::from_str_radix(parts[1], 16).expect("parse --reloc len");
+        let rom_off = usize::from_str_radix(parts[2], 16).expect("parse --reloc rom_off");
+        if rom_off + len <= rom.len() {
+            inputs.reloc_regions.push(RelocRegion::capture(pc24, rom_off, len));
+        }
+    }
     inputs
         .roots
         .retain(|key| !inputs.force_lle.contains(&key.pc24));
@@ -3845,7 +5333,7 @@ fn main() {
     )
     .expect("native analysis");
     let manifest = manifest_json(&inputs, &nodes, &exact, &sets, &helpers, &inline_args);
-    let text = serde_json::to_string_pretty(&manifest).expect("serialize manifest") + "\n";
+    let text = serde_json::to_string(&manifest).expect("serialize manifest") + "\n";
     fs::write(&manifest_path, text).expect("write manifest");
     let edge_count: usize = nodes.values().map(|node| node.demands.len()).sum();
     let lle = nodes

@@ -153,7 +153,7 @@ class ProgramManifest:
         }
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
+        return json.dumps(self.to_dict(), separators=(",", ":"), sort_keys=True) + "\n"
 
     @classmethod
     def from_dict(cls, value: Mapping) -> "ProgramManifest":

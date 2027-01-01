@@ -118,10 +118,10 @@ int main(void) {
   fails += check(output_words == 0,
                  "failed command clears the reported output size");
   projection[6] = 0x3900;
-  fails += check(!dsp1_hle_execute_state(&state, 0x02, projection, 7,
-                                         projection_output, 4, &output_words) &&
-                     !state.projection_valid,
-                 "unsupported projection invalidates prior raster state");
+  fails += check(dsp1_hle_execute_state(&state, 0x02, projection, 7,
+                                        projection_output, 4, &output_words) &&
+                     output_words == 4 && state.projection_valid,
+                 "steep Pilotwings pitch (>0x3800) succeeds as on real DSP-1");
   fails += check(!dsp1_hle_execute(0x08, input, 2, output, 2, &output_words),
                  "incorrect input size is rejected");
 

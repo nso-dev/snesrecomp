@@ -1102,6 +1102,22 @@ def _auto_pea_ptrcall_return(rom, bank: int, pc: int, m: int, x: int):
             continue
         if off + 2 >= image_length(rom) or rom[off] != 0xF4:
             continue
+        # $F4 may be an operand byte (Power Rangers STZ $1EF4 / RTS just
+        # before JMP ($AAE1,X)). Reject a candidate that sits inside the
+        # previous instruction when that predecessor is itself aligned.
+        overlapped = False
+        for back2, need in ((1, 1), (2, 2)):
+            prev = (pea_pc - back2) & 0xFFFF
+            try:
+                po = lorom_offset(bank, prev)
+            except AssertionError:
+                continue
+            pins = decode_insn(rom, po, prev, bank, m=m, x=x)
+            if pins is not None and pins.length > need:
+                overlapped = True
+                break
+        if overlapped:
+            continue
         operand = rom[off + 1] | (rom[off + 2] << 8)
         cur = (pea_pc + 3) & 0xFFFF
         ok = True
@@ -1465,8 +1481,17 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
                         return x_added & 0xFF
                 else:
                     return_valid |= return_mask(start, size)
+        elif op == 0xC8 and y_pulled:             # INY
+            y_added = (y_added + 1) & 0xFFFF
         elif op == 0x5A:                          # PHY
-            push_bytes(1 if x else 2)
+            size = 1 if x else 2
+            start = push_bytes(size)
+            if y_pulled and y_pulled_size == size and start == 1:
+                if y_added:
+                    if (return_valid | return_mask(start, size)) == 0b11:
+                        return y_added & 0xFF
+                else:
+                    return_valid |= return_mask(start, size)
         elif op == 0x08:                          # PHP
             status_slots[push_bytes(1)] = (m, x, decimal)
         elif op in (0x8B, 0x4B):                 # PHB / PHK
@@ -1482,34 +1507,17 @@ def _detect_inline_arg_bytes_stack_slot(rom: bytes, bank: int, addr: int,
             a_added = 0
             a_carry = None
         elif op == 0x7A:                          # PLY
-            stack_depth += 1 if x else 2
-            a_slot = None
-            a_slot_size = 0
-            a_pulled = False
-            a_pulled_size = 0
-            a_added = 0
-            a_carry = None
+            size = 1 if x else 2
             y_slot = None
             y_slot_size = 0
-            y_pulled = False
-            y_pulled_size = 0
+            y_pulled = return_bytes_valid(stack_depth + 1, size)
+            y_pulled_size = size if y_pulled else 0
             y_added = 0
+            stack_depth += size
         elif op == 0xAB:                          # PLB
             stack_depth += 1
-            a_slot = None
-            a_slot_size = 0
-            a_pulled = False
-            a_pulled_size = 0
-            a_added = 0
-            a_carry = None
         elif op == 0x2B:                          # PLD
             stack_depth += 2
-            a_slot = None
-            a_slot_size = 0
-            a_pulled = False
-            a_pulled_size = 0
-            a_added = 0
-            a_carry = None
         elif op == 0x28:                          # PLP
             saved = status_slots.pop(stack_depth + 1, None)
             if saved is None:
@@ -1770,26 +1778,28 @@ def classify_dispatch_helper(rom: bytes, bank: int, addr: int,
     from snes65816 import (decode_insn, lorom_offset, ACC, INDIR, INDIR_X,
                             INDIR_L)
     insns = []
+    cur_bank = bank
     pc = addr & 0xFFFF
     m, x = 1, 1
     safety = 0
+    jmp_hops = 0
     while safety < 256:
         safety += 1
         # cfg `mod_hook` / `mod_hook_target` past the entry: a host callback
         # (or a redirect) may change A, X, Y, D or memory mid-idiom.
-        if pc != (addr & 0xFFFF) and ((bank & 0xFF) << 16 | pc) in barrier_sites:
+        if (cur_bank != bank or pc != (addr & 0xFFFF)) and ((cur_bank & 0xFF) << 16 | pc) in barrier_sites:
             return None
         from snes65816 import is_rom_address
-        if not is_rom_address(bank, pc):
+        if not is_rom_address(cur_bank, pc):
             return None
         try:
-            offset = lorom_offset(bank, pc)
+            offset = lorom_offset(cur_bank, pc)
         except AssertionError:
             return None
         if offset >= image_length(rom):
             return None
         try:
-            ins = decode_insn(rom, offset, pc, bank, m=m, x=x)
+            ins = decode_insn(rom, offset, pc, cur_bank, m=m, x=x)
         except Exception:
             return None
         if ins is None:
@@ -1802,14 +1812,50 @@ def classify_dispatch_helper(rom: bytes, bank: int, addr: int,
         elif ins.mnem == 'SEP':
             if ins.operand & 0x20: m = 1
             if ins.operand & 0x10: x = 1
+        if ins.opcode in (0x4C, 0x80, 0x82) and jmp_hops < 4:
+            jmp_hops += 1
+            pc = ins.operand & 0xFFFF
+            continue
+        if ins.opcode == 0x5C and jmp_hops < 4:
+            jmp_hops += 1
+            cur_bank = (ins.operand >> 16) & 0xFF
+            pc = ins.operand & 0xFFFF
+            continue
         if ins.mnem in ('RTS', 'RTL', 'RTI', 'BRA', 'BRL', 'JMP', 'JML', 'STP'):
             break
         pc = (pc + ins.length) & 0xFFFF
 
     if not insns:
         return None
-    # Must pull return address off stack.
-    if not any(i.mnem in ('PLA', 'PLY') for i in insns):
+    # Must pull caller's return address off stack (unbalanced PLA/PLY,
+    # not a balanced PHA..PLA / PHY..PLY save/restore around a call).
+    _depth = 0
+    _pulled_ret = False
+    _cm, _cx = 1, 1
+    for _i in insns:
+        _mn = _i.mnem
+        if _mn == 'REP':
+            if _i.operand & 0x20: _cm = 0
+            if _i.operand & 0x10: _cx = 0
+        elif _mn == 'SEP':
+            if _i.operand & 0x20: _cm = 1
+            if _i.operand & 0x10: _cx = 1
+        elif _mn == 'PHA': _depth += 2 - _cm
+        elif _mn in ('PHX', 'PHY'): _depth += 2 - _cx
+        elif _mn in ('PHP', 'PHB', 'PHK'): _depth += 1
+        elif _mn in ('PHD', 'PEA', 'PEI', 'PER'): _depth += 2
+        elif _mn == 'PLA':
+            _depth -= 2 - _cm
+            if _depth < 0:
+                _pulled_ret = True
+        elif _mn == 'PLY':
+            _depth -= 2 - _cx
+            if _depth < 0:
+                _pulled_ret = True
+        elif _mn == 'PLX': _depth -= 2 - _cx
+        elif _mn in ('PLP', 'PLB'): _depth -= 1
+        elif _mn == 'PLD': _depth -= 2
+    if not _pulled_ret:
         return None
     # Must end with an indirect jump.
     last = insns[-1]
@@ -2295,11 +2341,13 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
         # Not while this path holds a PHP the sibling will PLP (Super
         # Metroid QueueSfxN_MaxK -> QueueSfxN_Internal): split there, the
         # sibling pops a P it never pushed. Mirrors the native decoder.
+        from v2.codegen import has_exact_variant as _has_exact_variant
         if (sibling_entry_pcs is not None
-                and edge_kind == 'jump'
+                and edge_kind != 'entry'
                 and not getattr(graph, 'has_internal_stack_dispatch', False)
                 and not key.p_stack
                 and pc in sibling_entry_pcs
+                and _has_exact_variant((bank << 16) | (pc & 0xFFFF), key.m, key.x)
                 and not any(delta is not None and delta > 0 for delta in
                             _return_stack_delta_states(graph, addr24(bank, pred_pc))
                             .get(addr24(bank, pred_pc), ()))):
@@ -2482,7 +2530,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                         entries.append(0)
                         tbl_pc += entry_size
                         continue
-                    if addr16 < 0x8000:
+                    if not is_rom_address(bank, addr16):
                         break
                     if _dispatch_target_is_padding(rom, bank, addr16):
                         break
@@ -2611,7 +2659,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
             # to a plain JMP to the read target, but produced as a
             # dispatch so the same emit path applies.
             if (auth is None and insn.mode == INDIR
-                    and (insn.operand & 0xFFFF) >= 0x8000):
+                    and is_rom_address(bank, insn.operand & 0xFFFF)):
                 tbl_pc = insn.operand & 0xFFFF
                 entry_size = 3 if _dispatch_kind(insn) == 'long' else 2
                 try:
@@ -2624,7 +2672,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                     tgt_hi = rom[tbl_off + 1]
                     tgt16 = tgt_lo | (tgt_hi << 8)
                     tgt_bank = rom[tbl_off + 2] if entry_size == 3 else bank
-                    if (tgt16 >= 0x8000
+                    if (is_rom_address(tgt_bank, tgt16)
                             and not _addr_in_data_regions(
                                 data_regions, tgt_bank, tgt16)
                             and not _dispatch_target_is_padding(
@@ -2727,7 +2775,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                                 continue
                             eb = (e >> 16) & 0xFF
                             e16 = e & 0xFFFF
-                            if eb == bank and 0x8000 <= e16 <= 0xFFFF:
+                            if eb == bank and is_rom_address(eb, e16):
                                 extra_succs.append(
                                     (DecodeKey(addr24(eb, e16), site_m, site_x, ()),
                                      'jump'))
@@ -2883,7 +2931,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                             continue
                         eb = (e >> 16) & 0xFF
                         e16 = e & 0xFFFF
-                        if eb == bank and 0x8000 <= e16 <= 0xFFFF:
+                        if eb == bank and is_rom_address(eb, e16):
                             labeled_succ.append(
                                 (DecodeKey(addr24(eb, e16), 1, 1, ()),
                                  'jump'))
@@ -2928,7 +2976,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                             continue
                         eb = (e >> 16) & 0xFF
                         e16 = e & 0xFFFF
-                        if eb == bank and 0x8000 <= e16 <= 0xFFFF:
+                        if eb == bank and is_rom_address(eb, e16):
                             labeled_succ.append(
                                 (DecodeKey(addr24(eb, e16), site_m, site_x, ()),
                                  'dispatch'))
@@ -3093,7 +3141,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                 for e in entries:
                     e16 = e & 0xFFFF
                     eb = (e >> 16) & 0xFF if kind == 'long' else bank
-                    if eb == bank and 0x8000 <= e16 <= 0xFFFF:
+                    if eb == bank and is_rom_address(eb, e16):
                         labeled_succ.append(
                             (DecodeKey(addr24(eb, e16), site_m, site_x, ()), 'jump')
                         )
@@ -3122,7 +3170,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
             # below. A WRAM-range operand is the discriminator: a function-
             # pointer table never lives in PPU/APU registers ($2000-$5FFF)
             # or ROM ($8000+); it lives in WRAM.
-            if (insn.operand & 0xFFFF) < 0x2000:
+            if (insn.operand & 0xFFFF) < 0x2000 or (insn.operand & 0xFFFF) >= 0x8000:
                 insn.dispatch_runtime = True
                 insn.dispatch_idx_reg = 'X'
                 labeled_succ = _labeled_successors(
@@ -3375,8 +3423,10 @@ def _return_stack_delta_states(
     in_states: Dict[DecodeKey, Set[Optional[int]]] = {graph.entry: {0}}
     worklist = [graph.entry]
     returns: Dict[int, Set[Optional[int]]] = defaultdict(set)
+    in_worklist = set(worklist)
     while worklist:
         key = worklist.pop()
+        in_worklist.discard(key)
         di = graph.insns.get(key)
         if di is None:
             continue
@@ -3407,9 +3457,13 @@ def _return_stack_delta_states(
                 continue
             old = in_states.get(succ, set())
             merged = old | next_states
+            if len(merged) > 8:
+                merged = {None}
             if merged != old:
                 in_states[succ] = merged
-                worklist.append(succ)
+                if succ not in in_worklist:
+                    in_worklist.add(succ)
+                    worklist.append(succ)
     return dict(returns)
 
 

@@ -8,7 +8,10 @@ by a NULL dispatch-table slot and therefore executes through LLE.
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import multiprocessing
+import os
 import json
 import pathlib
 import re
@@ -746,6 +749,15 @@ def build_emission_entries(manifest: ProgramManifest, parsed,
         # for an absent exact slot would execute the ROM body instead of the
         # declared override.  Materialize the tiny HLE shim for every exact
         # M/X combination whenever any live manifest demand reaches it.
+        # LoROM mirror-bank dedup: if both low bank ($00-$3F) and FastROM
+        # mirror ($80-$BF) are AOT_ELIGIBLE for this (m,x), emit only the
+        # canonical $80+ body and alias the low bank in g_dispatch_table.
+        if not has_hle and (key.pc24 >> 16) < 0x80:
+            _mp = _lorom_mirror_pc24(key.pc24)
+            if _mp is not None:
+                _mnode = manifest.nodes.get(VariantKey(_mp, key.m, key.x))
+                if _mnode is not None and _mnode.disposition == NodeDisposition.AOT_ELIGIBLE:
+                    continue
         materialize(key.pc24, all_modes if has_hle else ((key.m, key.x),))
 
     # Declared overrides also cover boundaries only reached at runtime.
@@ -811,8 +823,9 @@ def _collect_ram_routines(parsed):
 def emit_dispatch_table(manifest: ProgramManifest, emitted_variants: Mapping,
                         name_for_pc: Mapping[int, str],
                         inline_arg_map: Mapping[int, int],
-                        ram_routines=(),
-                        module_prefix: str | None = None) -> str:
+                        ram_routines=(), node_max_pc=None,
+                        module_prefix: str | None = None,
+                        wram_live_operand_pcs=None) -> str:
     known_pcs = sorted({key.pc24 for key in manifest.nodes} |
                        {pc24 for pc24, modes in emitted_variants.items()
                         if modes})
@@ -828,6 +841,8 @@ def emit_dispatch_table(manifest: ProgramManifest, emitted_variants: Mapping,
     if module_prefix:
         # The table and every body it names live in this module's namespace.
         lines.append(f"#include \"{MODULE_NAMESPACE_HEADER}\"")
+    lines.append('#include "cpu_trace.h"')
+    lines.append('#include "common_cpu_infra.h"')
     lines.append('#include "generated_decls.h"')
     lines.extend(["", "const DispatchEntry g_dispatch_table[] = {"])
     if not known_pcs:
@@ -837,6 +852,12 @@ def emit_dispatch_table(manifest: ProgramManifest, emitted_variants: Mapping,
         slots = ["NULL"] * 4
         for m, x in emitted_variants.get(pc24, ()):
             slots[(m << 1) | x] = f"{base}_M{m}X{x}"
+        _mp = _lorom_mirror_pc24(pc24)
+        if _mp is not None and _mp in emitted_variants:
+            _mbase = base_name(_mp)
+            for m, x in emitted_variants.get(_mp, ()):
+                if slots[(m << 1) | x] == "NULL":
+                    slots[(m << 1) | x] = f"{_mbase}_M{m}X{x}"
         inline_n = inline_arg_map.get(
             pc24, inline_arg_map.get(_lorom_mirror_pc24(pc24), 0))
         lines.append(
@@ -866,20 +887,55 @@ def emit_dispatch_table(manifest: ProgramManifest, emitted_variants: Mapping,
     regions = sorted((rr.pc24, rr.pc24 + len(rr.data), rr.data)
                      for rr in ram_routines)
     guards = []
-    for pc24 in sorted(k for k in emitted_variants
-                       if ((k >> 16) & 0xFF) in (0x7E, 0x7F)):
+    def _is_wram_pc24(k):
+        bk = (k >> 16) & 0xFF
+        a16 = k & 0xFFFF
+        return bk in (0x7E, 0x7F) or (a16 < 0x2000 and (bk & 0x7F) < 0x40)
+
+    for pc24 in sorted(k for k in emitted_variants if _is_wram_pc24(k)):
         covering = next(((b, e, d) for (b, e, d) in regions if b <= pc24 < e),
                         None)
         if covering is None:
-            # An emitted WRAM node with no covering ram_routine cannot have
-            # been decoded (no byte source); nothing to guard. Skip defensively.
             continue
         base, end, data = covering
-        guards.append((pc24, end - pc24, _fnv1a_u32(data[pc24 - base:])))
+        max_pc = node_max_pc.get(pc24) if node_max_pc else None
+        if max_pc is not None and pc24 <= max_pc < end:
+            _last_op = data[max_pc - base]
+            if _last_op in (0x60, 0x6B, 0x40, 0xCB, 0xDB):
+                _last_len = 1
+            elif _last_op in (0x80, 0x10, 0x30, 0x50, 0x70, 0x90, 0xB0, 0xD0, 0xF0):
+                _last_len = 2
+            elif _last_op in (0x4C, 0x6C, 0x7C, 0xDC, 0x20, 0xFC, 0x82):
+                _last_len = 3
+            else:
+                _last_len = 4
+            glen = min(end - pc24, (max_pc - pc24) + _last_len)
+        else:
+            glen = end - pc24
+        chunk = data[pc24 - base:pc24 - base + glen]
+        live_set = wram_live_operand_pcs or ()
+        masked_offsets = [i for i in range(glen) if (pc24 + i) in live_set]
+        if masked_offsets:
+            mask_bytes = bytearray((glen + 7) // 8)
+            for i in masked_offsets:
+                mask_bytes[i >> 3] |= 1 << (i & 7)
+            h = 2166136261
+            for i, b in enumerate(chunk):
+                if mask_bytes[i >> 3] & (1 << (i & 7)):
+                    continue
+                h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+            mask_sym = f"_ram_guard_mask_{pc24:06X}"
+            guards.append((pc24, glen, h, mask_sym, bytes(mask_bytes)))
+        else:
+            guards.append((pc24, glen, _fnv1a_u32(chunk), None, None))
+    for pc24, glen, ghash, mask_sym, mask_bytes in guards:
+        if mask_sym is not None:
+            vals = ", ".join(f"0x{b:02X}u" for b in mask_bytes)
+            lines.append(f"static const uint8 {mask_sym}[] = {{ {vals} }};")
     lines.append("const RamRoutineGuard g_ram_routine_guards[] = {")
     if not guards:
         lines.append("    { 0xFFFFFFFFu, 0u, 0u },")
-    for pc24, glen, ghash in guards:
+    for pc24, glen, ghash, mask_sym, _ in guards:
         lines.append(
             f"    {{ 0x{pc24:06X}u, {glen}u, 0x{ghash:08X}u }},  "
             f"/* {name_for_pc.get(pc24, '')} */")
@@ -891,10 +947,388 @@ def emit_dispatch_table(manifest: ProgramManifest, emitted_variants: Mapping,
         " sizeof(g_ram_routine_guards[0]));",
         "",
     ])
+    live_masks = [(pc24, mask_sym) for pc24, _, _, mask_sym, _ in guards if mask_sym is not None]
+    if live_masks:
+        lines.append("const RamRoutineLiveMask g_ram_routine_live_masks[] = {")
+        for pc24, mask_sym in live_masks:
+            lines.append(f"    {{ 0x{pc24:06X}u, {mask_sym} }},")
+        lines.extend([
+            "};",
+            "const unsigned g_ram_routine_live_mask_count =",
+            "    (unsigned)(sizeof(g_ram_routine_live_masks) /"
+            " sizeof(g_ram_routine_live_masks[0]));",
+            "__attribute__((constructor)) static void _snes_register_ram_live_masks(void) {",
+            "    cpu_select_program_live_masks(g_ram_routine_live_masks, g_ram_routine_live_mask_count);",
+            "}",
+            "",
+        ])
+    lines.extend([
+        "uint8 recomp_nz8(CpuState *cpu, uint8 v) {",
+        "  cpu->_flag_Z = (v == 0) ? 1 : 0;",
+        "  cpu->_flag_N = (v & 0x80) ? 1 : 0;",
+        "  return v;",
+        "}",
+        "uint16 recomp_nz16(CpuState *cpu, uint16 v) {",
+        "  cpu->_flag_Z = (v == 0) ? 1 : 0;",
+        "  cpu->_flag_N = (v & 0x8000) ? 1 : 0;",
+        "  return v;",
+        "}",
+        "uint8 recomp_adc8(CpuState *cpu, uint8 L, uint8 R) {",
+        "  uint8 _o;",
+        "  if (cpu->_flag_D) {",
+        "    int _bcd = (L & 0xf) + (R & 0xf) + cpu->_flag_C;",
+        "    if (_bcd > 0x9) _bcd = ((_bcd + 0x6) & 0xf) + 0x10;",
+        "    _bcd = (L & 0xf0) + (R & 0xf0) + _bcd;",
+        "    cpu->_flag_V = ((L & 0x80) == (R & 0x80)) && ((R & 0x80) != (_bcd & 0x80)) ? 1 : 0;",
+        "    if (_bcd > 0x9f) _bcd += 0x60;",
+        "    cpu->_flag_C = (_bcd > 0xff) ? 1 : 0;",
+        "    _o = (uint8)(_bcd & 0xff);",
+        "  } else {",
+        "    uint32 _t = (uint32)L + (uint32)R + cpu->_flag_C;",
+        "    _o = (uint8)_t;",
+        "    cpu->_flag_C = (_t & 0x100u) ? 1 : 0;",
+        "    cpu->_flag_V = (((L ^ _o) & (R ^ _o) & 0x80) != 0) ? 1 : 0;",
+        "  }",
+        "  return recomp_nz8(cpu, _o);",
+        "}",
+        "uint16 recomp_adc16(CpuState *cpu, uint16 L, uint16 R) {",
+        "  uint16 _o;",
+        "  if (cpu->_flag_D) {",
+        "    int _bcd = (L & 0xf) + (R & 0xf) + cpu->_flag_C;",
+        "    if (_bcd > 0x9) _bcd = ((_bcd + 0x6) & 0xf) + 0x10;",
+        "    _bcd = (L & 0xf0) + (R & 0xf0) + _bcd;",
+        "    if (_bcd > 0x9f) _bcd = ((_bcd + 0x60) & 0xff) + 0x100;",
+        "    _bcd = (L & 0xf00) + (R & 0xf00) + _bcd;",
+        "    if (_bcd > 0x9ff) _bcd = ((_bcd + 0x600) & 0xfff) + 0x1000;",
+        "    _bcd = (L & 0xf000) + (R & 0xf000) + _bcd;",
+        "    cpu->_flag_V = ((L & 0x8000) == (R & 0x8000)) && ((R & 0x8000) != (_bcd & 0x8000)) ? 1 : 0;",
+        "    if (_bcd > 0x9fff) _bcd += 0x6000;",
+        "    cpu->_flag_C = (_bcd > 0xffff) ? 1 : 0;",
+        "    _o = (uint16)_bcd;",
+        "  } else {",
+        "    uint32 _t = (uint32)L + (uint32)R + cpu->_flag_C;",
+        "    _o = (uint16)_t;",
+        "    cpu->_flag_C = (_t & 0x10000u) ? 1 : 0;",
+        "    cpu->_flag_V = (((L ^ _o) & (R ^ _o) & 0x8000) != 0) ? 1 : 0;",
+        "  }",
+        "  return recomp_nz16(cpu, _o);",
+        "}",
+        "uint8 recomp_sbc8(CpuState *cpu, uint8 L, uint8 R) {",
+        "  uint8 _o;",
+        "  if (cpu->_flag_D) {",
+        "    int _bcv = (R ^ 0xff) & 0xff;",
+        "    int _bcd = (L & 0xf) + (_bcv & 0xf) + cpu->_flag_C;",
+        "    if (_bcd < 0x10) _bcd = (_bcd - 0x6) & ((_bcd - 0x6 < 0) ? 0xf : 0x1f);",
+        "    _bcd = (L & 0xf0) + (_bcv & 0xf0) + _bcd;",
+        "    cpu->_flag_V = ((L & 0x80) == (_bcv & 0x80)) && ((_bcv & 0x80) != (_bcd & 0x80)) ? 1 : 0;",
+        "    if (_bcd < 0x100) _bcd -= 0x60;",
+        "    cpu->_flag_C = (_bcd > 0xff) ? 1 : 0;",
+        "    _o = (uint8)(_bcd & 0xff);",
+        "  } else {",
+        "    uint32 _t = (uint32)L - (uint32)R - (1 - cpu->_flag_C);",
+        "    _o = (uint8)_t;",
+        "    cpu->_flag_C = (_t & 0x100u) ? 0 : 1;",
+        "    cpu->_flag_V = (((L ^ R) & (L ^ _o) & 0x80) != 0) ? 1 : 0;",
+        "  }",
+        "  return recomp_nz8(cpu, _o);",
+        "}",
+        "uint16 recomp_sbc16(CpuState *cpu, uint16 L, uint16 R) {",
+        "  uint16 _o;",
+        "  if (cpu->_flag_D) {",
+        "    int _bcv = (R ^ 0xffff) & 0xffff;",
+        "    int _bcd = (L & 0xf) + (_bcv & 0xf) + cpu->_flag_C;",
+        "    if (_bcd < 0x10) _bcd = (_bcd - 0x6) & ((_bcd - 0x6 < 0) ? 0xf : 0x1f);",
+        "    _bcd = (L & 0xf0) + (_bcv & 0xf0) + _bcd;",
+        "    if (_bcd < 0x100) _bcd = (_bcd - 0x60) & ((_bcd - 0x60 < 0) ? 0xff : 0x1ff);",
+        "    _bcd = (L & 0xf00) + (_bcv & 0xf00) + _bcd;",
+        "    if (_bcd < 0x1000) _bcd = (_bcd - 0x600) & ((_bcd - 0x600 < 0) ? 0xfff : 0x1fff);",
+        "    _bcd = (L & 0xf000) + (_bcv & 0xf000) + _bcd;",
+        "    cpu->_flag_V = ((L & 0x8000) == (_bcv & 0x8000)) && ((_bcv & 0x8000) != (_bcd & 0x8000)) ? 1 : 0;",
+        "    if (_bcd < 0x10000) _bcd -= 0x6000;",
+        "    cpu->_flag_C = (_bcd > 0xffff) ? 1 : 0;",
+        "    _o = (uint16)_bcd;",
+        "  } else {",
+        "    uint32 _t = (uint32)L - (uint32)R - (1 - cpu->_flag_C);",
+        "    _o = (uint16)_t;",
+        "    cpu->_flag_C = (_t & 0x10000u) ? 0 : 1;",
+        "    cpu->_flag_V = (((L ^ R) & (L ^ _o) & 0x8000) != 0) ? 1 : 0;",
+        "  }",
+        "  return recomp_nz16(cpu, _o);",
+        "}",
+        "void recomp_cmp8(CpuState *cpu, uint8 L, uint8 R) {",
+        "  cpu->_flag_C = (L >= R) ? 1 : 0;",
+        "  recomp_nz8(cpu, (uint8)(L - R));",
+        "}",
+        "void recomp_cmp16(CpuState *cpu, uint16 L, uint16 R) {",
+        "  cpu->_flag_C = (L >= R) ? 1 : 0;",
+        "  recomp_nz16(cpu, (uint16)(L - R));",
+        "}",
+        "uint8 recomp_asl8(CpuState *cpu, uint8 v) { cpu->_flag_C = (v & 0x80) ? 1 : 0; return recomp_nz8(cpu, (uint8)(v << 1)); }",
+        "uint16 recomp_asl16(CpuState *cpu, uint16 v) { cpu->_flag_C = (v & 0x8000) ? 1 : 0; return recomp_nz16(cpu, (uint16)(v << 1)); }",
+        "uint8 recomp_lsr8(CpuState *cpu, uint8 v) { cpu->_flag_C = (v & 1) ? 1 : 0; return recomp_nz8(cpu, (uint8)(v >> 1)); }",
+        "uint16 recomp_lsr16(CpuState *cpu, uint16 v) { cpu->_flag_C = (v & 1) ? 1 : 0; return recomp_nz16(cpu, (uint16)(v >> 1)); }",
+        "uint8 recomp_rol8(CpuState *cpu, uint8 v) { uint8 o = (uint8)((v << 1) | cpu->_flag_C); cpu->_flag_C = (v & 0x80) ? 1 : 0; return recomp_nz8(cpu, o); }",
+        "uint16 recomp_rol16(CpuState *cpu, uint16 v) { uint16 o = (uint16)((v << 1) | cpu->_flag_C); cpu->_flag_C = (v & 0x8000) ? 1 : 0; return recomp_nz16(cpu, o); }",
+        "uint8 recomp_ror8(CpuState *cpu, uint8 v) { uint8 o = (uint8)((v >> 1) | ((uint8)cpu->_flag_C << 7)); cpu->_flag_C = (v & 1) ? 1 : 0; return recomp_nz8(cpu, o); }",
+        "uint16 recomp_ror16(CpuState *cpu, uint16 v) { uint16 o = (uint16)((v >> 1) | ((uint16)cpu->_flag_C << 15)); cpu->_flag_C = (v & 1) ? 1 : 0; return recomp_nz16(cpu, o); }",
+        "void recomp_bit8(CpuState *cpu, uint8 m, int imm) {",
+        "  cpu->_flag_Z = (((uint8)cpu->A & m) == 0) ? 1 : 0;",
+        "  if (!imm) { cpu->_flag_N = (m & 0x80) ? 1 : 0; cpu->_flag_V = (m & 0x40) ? 1 : 0; }",
+        "}",
+        "void recomp_bit16(CpuState *cpu, uint16 m, int imm) {",
+        "  cpu->_flag_Z = ((cpu->A & m) == 0) ? 1 : 0;",
+        "  if (!imm) { cpu->_flag_N = (m & 0x8000) ? 1 : 0; cpu->_flag_V = (m & 0x4000) ? 1 : 0; }",
+        "}",
+        "void recomp_inc_a(CpuState *cpu, int d) {",
+        "  if (cpu->m_flag) { uint8 lo = (uint8)((cpu->A & 0xFF) + d); cpu->A = (uint16)((cpu->A & 0xFF00) | lo); recomp_nz8(cpu, lo); }",
+        "  else { cpu->A = (uint16)(cpu->A + d); recomp_nz16(cpu, cpu->A); }",
+        "}",
+        "void recomp_inc_x(CpuState *cpu, int d) {",
+        "  if (cpu->x_flag) { uint8 lo = (uint8)((cpu->X & 0xFF) + d); cpu->X = (uint16)lo; recomp_nz8(cpu, lo); }",
+        "  else { cpu->X = (uint16)(cpu->X + d); recomp_nz16(cpu, cpu->X); }",
+        "}",
+        "void recomp_inc_y(CpuState *cpu, int d) {",
+        "  if (cpu->x_flag) { uint8 lo = (uint8)((cpu->Y & 0xFF) + d); cpu->Y = (uint16)lo; recomp_nz8(cpu, lo); }",
+        "  else { cpu->Y = (uint16)(cpu->Y + d); recomp_nz16(cpu, cpu->Y); }",
+        "}",
+        "void recomp_incmem8(CpuState *cpu, uint8 b, uint16 a, int d) {",
+        "  uint8 v = (uint8)(cpu_read8(cpu, b, a) + d); cpu_write8(cpu, b, a, v); recomp_nz8(cpu, v);",
+        "}",
+        "void recomp_incmem16(CpuState *cpu, uint8 b, uint16 a, int d) {",
+        "  uint16 v = (uint16)(cpu_read16(cpu, b, a) + d); cpu_write16(cpu, b, a, v); recomp_nz16(cpu, v);",
+        "}",
+        "void recomp_incmem16_lin(CpuState *cpu, uint8 b, uint16 a, int d) {",
+        "  uint16 v = (uint16)(cpu_read16_linear(cpu, b, a) + d); cpu_write16_linear(cpu, b, a, v); recomp_nz16(cpu, v);",
+        "}",
+        "void recomp_rep(CpuState *cpu, uint8 m) {",
+        "  uint8 _op = cpu->P; cpu_mirrors_to_p(cpu); cpu->P = (uint8)(cpu->P & ~m); cpu_p_to_mirrors(cpu); cpu_trace_px_record(cpu, 0, 1, _op, cpu->P);",
+        "}",
+        "void recomp_sep(CpuState *cpu, uint8 m) {",
+        "  uint8 _op = cpu->P; cpu_mirrors_to_p(cpu); cpu->P = (uint8)(cpu->P | m); cpu_p_to_mirrors(cpu); cpu_trace_px_record(cpu, 0, 0, _op, cpu->P);",
+        "}",
+        "static inline void _rp8(CpuState *cpu, uint8 v) { cpu_write8(cpu, 0x00, cpu->S, v); cpu->S = (uint16)(cpu->S - 1); }",
+        "static inline void _rp16(CpuState *cpu, uint16 v) { _rp8(cpu, (uint8)(v >> 8)); _rp8(cpu, (uint8)(v & 0xFF)); }",
+        "static inline uint8 _rl8(CpuState *cpu) { cpu->S = (uint16)(cpu->S + 1); return cpu_read8(cpu, 0x00, cpu->S); }",
+        "static inline uint16 _rl16(CpuState *cpu) { uint8 lo = _rl8(cpu); uint8 hi = _rl8(cpu); return (uint16)(lo | ((uint16)hi << 8)); }",
+        "void recomp_pha8(CpuState *cpu) { _rp8(cpu, (uint8)(cpu->A & 0xFF)); }",
+        "void recomp_pha16(CpuState *cpu) { _rp16(cpu, cpu->A); }",
+        "void recomp_phav(CpuState *cpu) { if (cpu->m_flag) _rp8(cpu, (uint8)(cpu->A & 0xFF)); else _rp16(cpu, cpu->A); }",
+        "void recomp_phx8(CpuState *cpu) { _rp8(cpu, (uint8)(cpu->X & 0xFF)); }",
+        "void recomp_phx16(CpuState *cpu) { _rp16(cpu, cpu->X); }",
+        "void recomp_phxv(CpuState *cpu) { if (cpu->x_flag) _rp8(cpu, (uint8)(cpu->X & 0xFF)); else _rp16(cpu, cpu->X); }",
+        "void recomp_phy8(CpuState *cpu) { _rp8(cpu, (uint8)(cpu->Y & 0xFF)); }",
+        "void recomp_phy16(CpuState *cpu) { _rp16(cpu, cpu->Y); }",
+        "void recomp_phyv(CpuState *cpu) { if (cpu->x_flag) _rp8(cpu, (uint8)(cpu->Y & 0xFF)); else _rp16(cpu, cpu->Y); }",
+        "void recomp_php(CpuState *cpu) { cpu_mirrors_to_p(cpu); _rp8(cpu, (uint8)cpu->P); }",
+        "void recomp_phb(CpuState *cpu) { _rp8(cpu, (uint8)cpu->DB); }",
+        "void recomp_phk(CpuState *cpu) { _rp8(cpu, (uint8)cpu->PB); }",
+        "void recomp_phd(CpuState *cpu) { _rp16(cpu, cpu->D); }",
+        "void recomp_pla8(CpuState *cpu) { uint8 v = _rl8(cpu); cpu->A = (uint16)((cpu->A & 0xFF00) | v); recomp_nz8(cpu, v); }",
+        "void recomp_pla16(CpuState *cpu) { cpu->A = _rl16(cpu); recomp_nz16(cpu, cpu->A); }",
+        "void recomp_plav(CpuState *cpu) { if (cpu->m_flag) recomp_pla8(cpu); else recomp_pla16(cpu); }",
+        "void recomp_plx8(CpuState *cpu) { uint8 v = _rl8(cpu); cpu->X = (uint16)v; recomp_nz8(cpu, v); }",
+        "void recomp_plx16(CpuState *cpu) { cpu->X = _rl16(cpu); recomp_nz16(cpu, cpu->X); }",
+        "void recomp_plxv(CpuState *cpu) { if (cpu->x_flag) recomp_plx8(cpu); else recomp_plx16(cpu); }",
+        "void recomp_ply8(CpuState *cpu) { uint8 v = _rl8(cpu); cpu->Y = (uint16)v; recomp_nz8(cpu, v); }",
+        "void recomp_ply16(CpuState *cpu) { cpu->Y = _rl16(cpu); recomp_nz16(cpu, cpu->Y); }",
+        "void recomp_plyv(CpuState *cpu) { if (cpu->x_flag) recomp_ply8(cpu); else recomp_ply16(cpu); }",
+        "void recomp_plp(CpuState *cpu) { uint8 _op = cpu->P; cpu->P = _rl8(cpu); cpu_p_to_mirrors(cpu); cpu_trace_px_record(cpu, 0, 2, _op, cpu->P); }",
+        "void recomp_plb(CpuState *cpu) { uint8 v = _rl8(cpu); cpu->DB = v; recomp_nz8(cpu, v); }",
+        "void recomp_pld(CpuState *cpu) { cpu->D = _rl16(cpu); recomp_nz16(cpu, cpu->D); }",
+        "void recomp_charge(CpuState *cpu, uint32 cyc) {",
+        "  cpu->coprocessor_master_cycles = cpu->master_cycles;",
+        "  cpu->cycles += cyc;",
+        "  cpu->master_cycles += cyc * ((g_memsel && (cpu->PB & 0x80)) ? 6u : 8u);",
+        "}",
+        "void recomp_charge_const(CpuState *cpu, uint32 cyc, uint32 mcyc) {",
+        "  cpu->coprocessor_master_cycles = cpu->master_cycles;",
+        "  cpu->cycles += cyc;",
+        "  cpu->master_cycles += mcyc;",
+        "}",
+        "void recomp_charge1(CpuState *cpu) {",
+        "  cpu->cycles += 1;",
+        "  cpu->master_cycles += ((g_memsel && (cpu->PB & 0x80)) ? 6u : 8u);",
+        "}",
+        "void recomp_charge_d(CpuState *cpu) { if (cpu->D & 0xFF) recomp_charge1(cpu); }",
+        "RecompReturn recomp_rti(CpuState *cpu) {",
+        "  cpu->P = _rl8(cpu); cpu_p_to_mirrors(cpu);",
+        "  uint16 pc = _rl16(cpu);",
+        "  uint8 pb = cpu->PB;",
+        "  if (!cpu->emulation) pb = _rl8(cpu);",
+        "  RecompStackPop();",
+        "  return interp_bridge_aot_rti(cpu, ((uint32)pb << 16) | pc);",
+        "}",
+        "RecompReturn recomp_ret(CpuState *cpu, uint8 fsz, uint32 src24, uint16 entry_s, uint8 hrv, uint32 host_ret_pc24) {",
+        "  uint16 _ret_s = cpu->S;",
+        "  uint16 _rpcl = (uint16)_rl8(cpu);",
+        "  uint16 _rpch = (uint16)_rl8(cpu);",
+        "  uint8 _rpb = (fsz == 3) ? _rl8(cpu) : cpu->PB;",
+        "  uint32 _rpc = (uint32)((((_rpch << 8) | _rpcl) + 1u) & 0xFFFFu);",
+        "  uint32 _rpc24 = ((uint32)_rpb << 16) | _rpc;",
+        "#if SNESRECOMP_TRACE",
+        "  dbg_rts_trace(cpu, src24, entry_s, _ret_s, _rpc24, hrv);",
+        "#endif",
+        "  if (hrv == fsz && _ret_s == entry_s && !cpu_dispatch_pc_matches(_rpc24, host_ret_pc24) && !cpu_dispatch_has_entry(cpu, _rpc24)) {",
+        "    RecompStackPop(); return cpu_dispatch_pc_from(cpu, _rpc24, (uint16)(entry_s + fsz), src24);",
+        "  }",
+        "  if ((hrv == fsz || (hrv == 2 && fsz == 3)) && _ret_s == entry_s && cpu_dispatch_pc_matches(_rpc24, host_ret_pc24)) {",
+        "    RecompStackPop(); return RECOMP_RETURN_NORMAL;",
+        "  }",
+        "  if (_ret_s != entry_s) {",
+        "    int _anc_skip = cpu_resolve_ancestor_skip(_ret_s);",
+        "    if (_anc_skip >= 0) { RecompStackPop(); return (RecompReturn)_anc_skip; }",
+        "    if (hrv == fsz && cpu_dispatch_pc_matches(_rpc24, host_ret_pc24) && (uint16)(_ret_s - entry_s) < 0x8000u) {",
+        "      RecompStackPop(); return RECOMP_RETURN_NORMAL;",
+        "    }",
+        "    if (interp_bridge_return_targets_owner(_ret_s, cpu->S)) {",
+        "      RecompStackPopYield(); return interp_bridge_lle_yield_unwind(cpu, _rpc24);",
+        "    }",
+        "    if ((uint16)(_ret_s - entry_s) < 0x8000u && interp_bridge_has_direct_paired_bounce()) {",
+        "      RecompStackPop(); return cpu_dispatch_pc_from(cpu, _rpc24, (uint16)(entry_s + fsz), src24);",
+        "    }",
+        "  }",
+        "  if (_ret_s != entry_s && (uint16)(entry_s - _ret_s) < 0x8000u && interp_bridge_has_direct_paired_bounce()) {",
+        "    RecompStackPop(); return cpu_dispatch_pc_from(cpu, _rpc24, (uint16)(entry_s + fsz), src24);",
+        "  }",
+        "  if (_ret_s != entry_s && (uint16)(entry_s - _ret_s) < 0x8000u && cpu->S != entry_s && (uint16)(cpu->S - entry_s) < 0x8000u) {",
+        "    RecompStackPop(); return cpu_dispatch_pc_from(cpu, _rpc24, (uint16)(entry_s + fsz), src24);",
+        "  }",
+        "  if (_ret_s != entry_s && (uint16)(entry_s - _ret_s) < 0x8000u && !cpu_dispatch_has_entry(cpu, _rpc24)) {",
+        "    RecompStackPop(); return cpu_dispatch_indirect_tail6(cpu, _rpc24, src24, entry_s, (uint8)(hrv | 0x80u), host_ret_pc24);",
+        "  }",
+        "  if (hrv != 0 && _ret_s != entry_s && cpu->S == entry_s) {",
+        "    RecompReturn _tc = cpu_dispatch_tail_pc_from(cpu, _rpc24, entry_s, hrv, host_ret_pc24, (uint16)(entry_s + fsz), src24);",
+        "    RecompStackPop(); return _tc;",
+        "  }",
+        "  RecompStackPop();",
+        "  return cpu_dispatch_pc_from(cpu, _rpc24, (uint16)(entry_s + fsz), src24);",
+        "}",
+        "RecompReturn recomp_aot_tail(CpuState *cpu, uint32 pc24, uint32 site24, uint16 entry_s, uint8 hrv, uint32 host_ret);",
+        "RecompReturn recomp_aot_call(CpuState *cpu, uint32 pc24, uint32 site24);",
+        "RecompReturn recomp_tail(CpuState *cpu, RecompReturn (*fn)(CpuState *), uint16 entry_s, uint8 hrv, uint32 host_ret_pc24) {",
+        "  cpu->host_return_valid = hrv;",
+        "  cpu_tailcall_inherit_return_context(entry_s, hrv);",
+        "  cpu_tailcall_set_host_return_pc24(host_ret_pc24);",
+        "  RecompReturn _tc = fn(cpu);",
+        "  RecompStackPop();",
+        "  return _tc;",
+        "}",
+        "RecompReturn recomp_jsr(CpuState *cpu, uint16 ret16, uint16 tgt16, uint32 site24,",
+        "                        RecompReturn (*f0)(CpuState *), RecompReturn (*f1)(CpuState *),",
+        "                        RecompReturn (*f2)(CpuState *), RecompReturn (*f3)(CpuState *)) {",
+        "  _rp16(cpu, ret16);",
+        "  cpu->host_return_valid = 2;",
+        "  RecompReturn (*fn)(CpuState *) = NULL;",
+        "  switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {",
+        "    case 0: fn = f0; break; case 1: fn = f1; break;",
+        "    case 2: fn = f2; break; case 3: fn = f3; break;",
+        "  }",
+        "  if (fn) return fn(cpu);",
+        "  return cpu_dispatch_call_pc_pushed(cpu, ((uint32)cpu->PB << 16) | tgt16, site24, 2, NULL);",
+        "}",
+        "RecompReturn recomp_jsl(CpuState *cpu, uint16 ret16, uint8 push_pb_live, uint32 tgt24, uint32 site24,",
+        "                        RecompReturn (*f0)(CpuState *), RecompReturn (*f1)(CpuState *),",
+        "                        RecompReturn (*f2)(CpuState *), RecompReturn (*f3)(CpuState *)) {",
+        "  _rp8(cpu, push_pb_live ? cpu->PB : 0xFFu);",
+        "  _rp16(cpu, ret16);",
+        "  cpu->host_return_valid = 3;",
+        "  uint8 _saved_pb = cpu->PB;",
+        "  uint8 _tbank = (uint8)(tgt24 >> 16);",
+        "  cpu_trace_pb_change(cpu, site24, _saved_pb, _tbank, CPU_TR_JSL);",
+        "  cpu->PB = _tbank;",
+        "  RecompReturn (*fn)(CpuState *) = NULL;",
+        "  switch (((cpu->m_flag & 1) << 1) | (cpu->x_flag & 1)) {",
+        "    case 0: fn = f0; break; case 1: fn = f1; break;",
+        "    case 2: fn = f2; break; case 3: fn = f3; break;",
+        "  }",
+        "  RecompReturn _r = fn ? fn(cpu) : cpu_dispatch_call_pc_pushed(cpu, tgt24, site24, 3, NULL);",
+        "  if (_r == RECOMP_RETURN_NORMAL || !interp_bridge_lle_unwind_pending()) {",
+        "    cpu_trace_pb_change(cpu, site24, cpu->PB, _saved_pb, CPU_TR_RTL);",
+        "    cpu->PB = _saved_pb;",
+        "  }",
+        "  if (_r != RECOMP_RETURN_NORMAL) {",
+        "    cpu_trace_event(cpu, 0, CPU_TR_NLR_PROPAGATE, (uint8)_r, 0);",
+        "    cpu_trace_mark_nlr_exit(BD_EXIT_KIND_SKIP_PROPAGATION);",
+        "  }",
+        "  return _r;",
+        "}",
+        "RecompReturn recomp_brk(CpuState *cpu, uint32 site24, int is_cop, uint16 entry_s, uint8 hrv) {",
+        "  uint16 ret = (uint16)((site24 + 2u) & 0xFFFFu);",
+        "  cpu_mirrors_to_p(cpu);",
+        "  if (!cpu->emulation) _rp8(cpu, cpu->PB);",
+        "  _rp16(cpu, ret); _rp8(cpu, (uint8)cpu->P);",
+        "  cpu->P = (uint8)((cpu->P | 0x04u) & ~0x08u);",
+        "  cpu->_flag_I = 1; cpu->_flag_D = 0;",
+        "  uint16 va = cpu->emulation ? (is_cop ? 0xFFF4u : 0xFFFEu) : (is_cop ? 0xFFE4u : 0xFFE6u);",
+        "  uint32 vt = (uint32)cpu_read8(cpu, 0x00, va) | ((uint32)cpu_read8(cpu, 0x00, (uint16)(va + 1u)) << 8);",
+        "  cpu->PB = 0x00; RecompStackPop();",
+        "  return cpu_dispatch_indirect_tail6(cpu, vt, site24, entry_s, (uint8)(hrv | 0x80u), 0u);",
+        "}",
+        "int recomp_poll(CpuState *cpu) { WatchdogCheck(); return interp_bridge_lle_master_deadline_reached(cpu); }",
+        "RecompReturn recomp_yield(CpuState *cpu, uint16 pc16) { RecompStackPopYield(); return interp_bridge_lle_yield_unwind(cpu, ((uint32)cpu->PB << 16) | pc16); }",
+        "RecompReturn recomp_bal(CpuState *cpu, uint16 pc16, uint32 site24, uint16 entry_s, uint8 hrv) { RecompStackPop(); return cpu_dispatch_tail_pc_from(cpu, ((uint32)cpu->PB << 16) | pc16, entry_s, hrv, 0u, entry_s, site24); }",
+        "static RecompReturn (*_aot_lookup(CpuState *cpu, uint32 pc24))(CpuState *) {",
+        "  unsigned lo = 0, hi = g_dispatch_table_count;",
+        "  while (lo < hi) {",
+        "    unsigned mid = lo + ((hi - lo) >> 1);",
+        "    uint32 k = g_dispatch_table[mid].pc24;",
+        "    if (k == pc24) return g_dispatch_table[mid].variant[((cpu->m_flag & 1u) << 1) | (cpu->x_flag & 1u)];",
+        "    if (k < pc24) lo = mid + 1u; else hi = mid;",
+        "  }",
+        "  return NULL;",
+        "}",
+        "RecompReturn recomp_aot_tail(CpuState *cpu, uint32 pc24, uint32 site24, uint16 entry_s, uint8 hrv, uint32 host_ret) {",
+        "  (void)site24;",
+        "  RecompReturn (*fn)(CpuState *) = _aot_lookup(cpu, pc24);",
+        "  if (!fn) return RECOMP_RETURN_NORMAL;",
+        "  cpu->PB = (uint8)(pc24 >> 16);",
+        "  cpu_tailcall_inherit_return_context_full(entry_s, (uint8)(hrv & 0x7Fu), host_ret);",
+        "  return fn(cpu);",
+        "}",
+        "RecompReturn recomp_aot_call(CpuState *cpu, uint32 pc24, uint32 site24) {",
+        "  (void)site24;",
+        "  RecompReturn (*fn)(CpuState *) = _aot_lookup(cpu, pc24);",
+        "  if (!fn) return RECOMP_RETURN_NORMAL;",
+        "  uint8 saved_pb = cpu->PB;",
+        "  cpu->PB = (uint8)(pc24 >> 16);",
+        "  RecompReturn r = fn(cpu);",
+        "  cpu->PB = saved_pb;",
+        "  return r;",
+        "}",
+        "RecompReturn recomp_skip(RecompReturn r) { RecompStackPop(); return (RecompReturn)((int)r - 1); }",
+        "void recomp_rmiss(CpuState *cpu, uint32 res) { cpu_aot_resume_miss(cpu, ((res & 0xFFFFu) << 2) | ((cpu->m_flag & 1u) << 1) | (cpu->x_flag & 1u)); }",
+        "uint8 recomp_r8_d(CpuState *cpu, uint16 off) { return cpu_read8(cpu, 0x00, (uint16)(cpu->D + off)); }",
+        "uint16 recomp_r16_d(CpuState *cpu, uint16 off) { return cpu_read16(cpu, 0x00, (uint16)(cpu->D + off)); }",
+        "void recomp_w8_d(CpuState *cpu, uint16 off, uint8 v) { cpu_write8(cpu, 0x00, (uint16)(cpu->D + off), v); }",
+        "void recomp_w16_d(CpuState *cpu, uint16 off, uint16 v) { cpu_write16(cpu, 0x00, (uint16)(cpu->D + off), v); }",
+        "uint8 recomp_r8_s(CpuState *cpu, uint16 off) { return cpu_read8(cpu, 0x00, (uint16)(cpu->S + off)); }",
+        "uint16 recomp_r16_s(CpuState *cpu, uint16 off) { return cpu_read16(cpu, 0x00, (uint16)(cpu->S + off)); }",
+        "void recomp_w8_s(CpuState *cpu, uint16 off, uint8 v) { cpu_write8(cpu, 0x00, (uint16)(cpu->S + off), v); }",
+        "void recomp_w16_s(CpuState *cpu, uint16 off, uint16 v) { cpu_write16(cpu, 0x00, (uint16)(cpu->S + off), v); }",
+        "uint8 recomp_r8_a(CpuState *cpu, uint16 off) { return cpu_read8(cpu, cpu->DB, off); }",
+        "uint16 recomp_r16_a(CpuState *cpu, uint16 off) { return cpu_read16(cpu, cpu->DB, off); }",
+        "void recomp_w8_a(CpuState *cpu, uint16 off, uint8 v) { cpu_write8(cpu, cpu->DB, off, v); }",
+        "void recomp_w16_a(CpuState *cpu, uint16 off, uint16 v) { cpu_write16(cpu, cpu->DB, off, v); }",
+        "uint8 recomp_r8_ax(CpuState *cpu, uint16 off) { uint32 e = ((uint32)cpu->DB << 16) + off + cpu->X; return cpu_read8(cpu, (uint8)(e >> 16), (uint16)e); }",
+        "uint16 recomp_r16_ax(CpuState *cpu, uint16 off) { uint32 e = ((uint32)cpu->DB << 16) + off + cpu->X; return cpu_read16_linear(cpu, (uint8)(e >> 16), (uint16)e); }",
+        "void recomp_w8_ax(CpuState *cpu, uint16 off, uint8 v) { uint32 e = ((uint32)cpu->DB << 16) + off + cpu->X; cpu_write8(cpu, (uint8)(e >> 16), (uint16)e, v); }",
+        "void recomp_w16_ax(CpuState *cpu, uint16 off, uint16 v) { uint32 e = ((uint32)cpu->DB << 16) + off + cpu->X; cpu_write16_linear(cpu, (uint8)(e >> 16), (uint16)e, v); }",
+        "uint8 recomp_r8_ay(CpuState *cpu, uint16 off) { uint32 e = ((uint32)cpu->DB << 16) + off + cpu->Y; return cpu_read8(cpu, (uint8)(e >> 16), (uint16)e); }",
+        "uint16 recomp_r16_ay(CpuState *cpu, uint16 off) { uint32 e = ((uint32)cpu->DB << 16) + off + cpu->Y; return cpu_read16_linear(cpu, (uint8)(e >> 16), (uint16)e); }",
+        "void recomp_w8_ay(CpuState *cpu, uint16 off, uint8 v) { uint32 e = ((uint32)cpu->DB << 16) + off + cpu->Y; cpu_write8(cpu, (uint8)(e >> 16), (uint16)e, v); }",
+        "void recomp_w16_ay(CpuState *cpu, uint16 off, uint16 v) { uint32 e = ((uint32)cpu->DB << 16) + off + cpu->Y; cpu_write16_linear(cpu, (uint8)(e >> 16), (uint16)e, v); }",
+        "uint8 recomp_r8_lx(CpuState *cpu, uint32 a24) { uint32 e = a24 + cpu->X; return cpu_read8(cpu, (uint8)(e >> 16), (uint16)e); }",
+        "uint16 recomp_r16_lx(CpuState *cpu, uint32 a24) { uint32 e = a24 + cpu->X; return cpu_read16_linear(cpu, (uint8)(e >> 16), (uint16)e); }",
+        "void recomp_w8_lx(CpuState *cpu, uint32 a24, uint8 v) { uint32 e = a24 + cpu->X; cpu_write8(cpu, (uint8)(e >> 16), (uint16)e, v); }",
+        "void recomp_w16_lx(CpuState *cpu, uint32 a24, uint16 v) { uint32 e = a24 + cpu->X; cpu_write16_linear(cpu, (uint8)(e >> 16), (uint16)e, v); }",
+        "void recomp_xce(CpuState *cpu) { uint8 t = cpu->emulation; cpu->emulation = cpu->_flag_C; cpu->_flag_C = t; if (cpu->emulation) { cpu->m_flag = 1; cpu->x_flag = 1; cpu->X &= 0xFFu; cpu->Y &= 0xFFu; cpu->S = (uint16)(0x0100u | (cpu->S & 0xFFu)); cpu_mirrors_to_p(cpu); } }",
+
+        "",
+    ])
     return "\n".join(lines)
 
 
-_RESUME_FN = re.compile(r'^RecompReturn (\w+)\(CpuState \*cpu\) \{$')
+_RESUME_FN = re.compile(r'^RecompReturn (\w+)\(CpuState \*cpu\) (?:\{|__attribute__)')
 _RESUME_CASE = re.compile(r'/\* aot-resume \$([0-9A-F]{6}) m([01])x([01]) \*/$')
 
 
@@ -908,25 +1342,80 @@ def emit_aot_resume_table(sources: Iterable[pathlib.Path]) -> str:
     its CFG follows the code furthest, so it leaves for the interpreter least.
     A suspended frame resumes in its own variant, which the others need not
     match. Empty without the switch."""
+    _grp_fn_re = re.compile(r"^static\s+RecompReturn\s+(_grp_\w+)\(CpuState\s*\*cpu,\s*uint32\s+_entry\)\s*\{")
+    _case_lbl_re = re.compile(r"case\s+0x[0-9A-Fa-f]+u:\s*goto\s+L_([0-9A-F]{4})_M([01])X([01]);")
+    _case_mx_re = re.compile(r"case\s+0x[0-9A-Fa-f]+u:\s*goto\s+L_([0-9A-F]{4})_MX;")
+    _fn_mx_re = re.compile(r"_M([01])X([01])(?:_r)?$")
+    _grp_alias_re = re.compile(r"^RecompReturn\s+\w+_M([01])X([01])\(CpuState\s*\*cpu\)\s*\{\s*return\s+(_grp_\w+)\(cpu,\s*0x[0-9A-Fa-f]+u\);\s*\}$")
+    _bank_file_re = re.compile(r"bank([0-9a-fA-F]{2})")
+    _mx_alias_re = re.compile(r"^RecompReturn\s+(\w+)_M([01])X([01])\(CpuState\s*\*cpu\)\s*\{\s*return\s+(\w+_M[01]X[01])\(cpu\);\s*\}$")
     keys_of = defaultdict(list)
+    unified_grp_fns = set()
+    mx_aliases = []
     for path in sorted(sources):
+        bm = _bank_file_re.search(path.name)
+        file_bank = int(bm.group(1), 16) if bm else None
         fn = None
         for line in path.read_text().splitlines():
+            am = _mx_alias_re.match(line)
+            if am:
+                mx_aliases.append((am.group(4), (int(am.group(2)) << 1) | int(am.group(3))))
+                fn = None
+                continue
+            gam = _grp_alias_re.match(line)
+            if gam:
+                mx_aliases.append((gam.group(3) + "_r", (int(gam.group(1)) << 1) | int(gam.group(2))))
+                fn = None
+                continue
             m = _RESUME_FN.match(line)
             if m:
                 fn = m.group(1)
                 continue
+            gm = _grp_fn_re.match(line)
+            if gm:
+                fn = gm.group(1) + "_r"
+                continue
+            if not fn:
+                continue
             c = _RESUME_CASE.search(line)
-            if c and fn:
+            if c:
                 keys_of[fn].append(
                     (int(c.group(1), 16), (int(c.group(2)) << 1) | int(c.group(3))))
+            elif file_bank is not None:
+                cl = _case_lbl_re.search(line)
+                if cl:
+                    keys_of[fn].append(
+                        ((file_bank << 16) | int(cl.group(1), 16),
+                         (int(cl.group(2)) << 1) | int(cl.group(3))))
+                else:
+                    cm = _case_mx_re.search(line)
+                    if cm:
+                        unified_grp_fns.add(fn)
+                        pc24_u = (file_bank << 16) | int(cm.group(1), 16)
+                        _fm = _fn_mx_re.search(fn)
+                        _mx_vals = ((int(_fm.group(1)) << 1), (int(_fm.group(1)) << 1) | 1) if _fm else (0, 1, 2, 3)
+                        for _mx_u in _mx_vals:
+                            keys_of[fn].append((pc24_u, _mx_u))
+    for canon_fn, alias_mx in sorted(set(mx_aliases)):
+        if canon_fn.startswith("_grp_") and canon_fn not in unified_grp_fns:
+            continue
+        if canon_fn in keys_of:
+            cm = _fn_mx_re.search(canon_fn)
+            if cm:
+                diff = ((int(cm.group(1)) << 1) | int(cm.group(2))) ^ alias_mx
+                orig = list(keys_of[canon_fn])
+                keys_of[canon_fn].extend((pc24, mx ^ diff) for pc24, mx in orig)
+            else:
+                pcs = dict.fromkeys(pc24 for pc24, _ in keys_of[canon_fn])
+                keys_of[canon_fn].extend((pc24, alias_mx) for pc24 in pcs)
     by_key = defaultdict(list)
-    for fn in sorted(keys_of, key=lambda f: (-len(keys_of[f]), f)):
+    for fn in sorted(keys_of, key=lambda f: (f in unified_grp_fns, -len(keys_of[f]), f)):
         for key in dict.fromkeys(keys_of[fn]):
             by_key[key].append(fn)
     lines = ["", "/* Compiled resume entries (SNESRECOMP_AOT_RESUME). */"]
     for fn in sorted(keys_of):
-        lines.append(f"RecompReturn {fn}(CpuState *cpu);")
+        if fn.startswith("_grp_"):
+            lines.append(f"RecompReturn {fn}(CpuState *cpu);")
     lines.append("const AotResumeEntry g_aot_resume_table[] = {")
     if not by_key:
         lines.append("    { 0xFFFFFFFFu, 0, NULL },")
@@ -999,6 +1488,43 @@ def _bank_cache_key(bank: int, manifest: ProgramManifest, rom_digest: str,
     })
 
 
+
+_FORK_EMIT_FN = None
+def _fork_emit_bank_worker(bank):
+    return _FORK_EMIT_FN(bank)
+
+
+_FN_DECL_LINE_RE = re.compile(r"^(?:extern\s+)?RecompReturn\s+(\w+)\(CpuState\s*\*cpu\);$")
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _slim_tu_decls(out_dir: Path, decls_text: str, tu_paths: list[Path]) -> None:
+    """Write tiny recomp_helpers.h and replace '#include "generated_decls.h"' in each
+    bank*_v2.c TU with '#include "recomp_helpers.h"' plus only the extern decls that TU
+    actually references. Cuts ~1 GB of redundant header parsing on large games."""
+    helper_lines = []
+    fn_decls = {}
+    for ln in decls_text.splitlines():
+        m = _FN_DECL_LINE_RE.match(ln.strip())
+        if m:
+            fn_decls[m.group(1)] = ln
+        else:
+            helper_lines.append(ln)
+    (out_dir / "recomp_helpers.h").write_text("\n".join(helper_lines) + "\n", encoding="utf-8")
+    if len(fn_decls) < 200:
+        return  # small game: generated_decls.h is already tiny
+    fn_keys = fn_decls.keys()
+    inc_line = '#include "generated_decls.h"'
+    for tp in tu_paths:
+        src = tp.read_text(encoding="utf-8")
+        if inc_line not in src:
+            continue
+        used = _IDENT_RE.findall(src)
+        needed = [fn_decls[k] for k in sorted(set(used) & fn_keys)]
+        repl = '#include "recomp_helpers.h"\n' + ("\n".join(needed) + "\n" if needed else "")
+        tp.write_text(src.replace(inc_line, repl, 1), encoding="utf-8")
+
+
 def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
                  dispatch_helpers: Mapping, inline_arg_map: Mapping,
                  out_dir: pathlib.Path, manifest_text: str,
@@ -1010,6 +1536,8 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
                  instruction_blocks: bool = False,
                  region_paced: bool = False,
                  aot_resume: bool = True,
+                 pure_native: bool = False,
+                 compact_resume: bool = False,
                  shard_threshold_bytes: int = 4 * 1024 * 1024,
                  shard_pc_span: int = 0x0800,
                  check_link_closure: bool = True,
@@ -1106,6 +1634,7 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
         take_rejected_call_targets()
         take_trampoline_returns()
 
+        banks_to_emit = []
         for bank in all_banks:
             cache_key = _bank_cache_key(
                 bank, manifest, rom_digest, generator_digest, config_digest,
@@ -1137,6 +1666,10 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
                 reused_banks += 1
                 continue
 
+            banks_to_emit.append(bank)
+
+        def _emit_bank_chunk(task):
+            bank, chunk_idx, chunk_entries, all_bank_pcs = task
             cfg = _cfg_for_bank(cfg_by_bank, bank)
             indirect_dispatch = {}
             if cfg is not None:
@@ -1194,10 +1727,11 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
                     if region_bank != bank and _lorom_mirror_pc24((region_bank << 16) | start) == ((bank << 16) | start):
                         data_regions.append((bank, start, end))
             source = emit_bank(
-                rom, bank, entries_by_bank.get(bank, []),
+                rom, bank, chunk_entries,
                 instruction_blocks=instruction_blocks,
                 region_paced=region_paced,
                 aot_resume=aot_resume,
+                compact_resume=compact_resume,
                 dispatch_helpers=dict(dispatch_helpers) or None,
                 indirect_call_tables=indirect_call_tables,
                 indirect_dispatch=indirect_dispatch or None,
@@ -1221,36 +1755,85 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
                               if enable_hle and cfg is not None else None),
                 inline_arg_map=dict(inline_arg_map) or None,
                 declared_entry_pcs=(
-                    {entry.start & 0xFFFF for entry in cfg.entries}
-                    if cfg is not None else None),
-                host_alias_entries=host_alias_entries,
+                    set(all_bank_pcs) | ({entry.start & 0xFFFF for entry in cfg.entries} if cfg is not None else set())),
+                host_alias_entries=(host_alias_entries if chunk_idx == 0 else {}),
                 file_header=(bank_file_header(bank)
                              if bank_file_header else None),
             )
-            new_bank_symbols[f"{bank:02X}"] = collect_bank_symbols(source)
-            symbol_pcs = {
-                (entry.name or
-                 f"bank_{bank:02X}_{entry.start & 0xFFFF:04X}"):
-                    entry.start & 0xFFFF
-                for entry in entries_by_bank.get(bank, ())
-            }
-            symbol_pcs.update({
-                name: pc24 & 0xFFFF
-                for name, (pc24, _modes, _interrupt)
-                in host_alias_entries.items()
-                if ((pc24 >> 16) & 0xFF) == bank
-            })
-            names, _changes = write_bank_translation_units(
-                staging, bank, symbol_pcs, source,
-                threshold_bytes=max(0, int(shard_threshold_bytes)),
-                pc_span=max(0, int(shard_pc_span)))
-            new_bank_outputs[f"{bank:02X}"] = list(names)
-            planned_bank_outputs.update(names)
-            emitted_banks += 1
+            return bank, chunk_idx, source
+        if banks_to_emit:
+            # Build balanced PC-grouped chunks across all banks so all 12 cores stay busy.
+            _tasks = []
+            _chunk_target = 350
+            for _b in sorted(banks_to_emit, key=lambda b: -len(entries_by_bank.get(b, ()))) :
+                _ents = entries_by_bank.get(_b, [])
+                _all_pcs = frozenset(e.start & 0xFFFF for e in _ents)
+                if len(_ents) <= _chunk_target:
+                    _tasks.append((_b, 0, _ents, _all_pcs))
+                else:
+                    _cur = []
+                    _cidx = 0
+                    _prev_pc = None
+                    for _e in _ents:
+                        _epc = _e.start & 0xFFFF
+                        if _cur and len(_cur) >= _chunk_target and _epc != _prev_pc:
+                            _tasks.append((_b, _cidx, _cur, _all_pcs))
+                            _cur = []
+                            _cidx += 1
+                        _cur.append(_e)
+                        _prev_pc = _epc
+                    if _cur:
+                        _tasks.append((_b, _cidx, _cur, _all_pcs))
+            _njobs = min(len(_tasks), max(1, min(12, os.cpu_count() or 1)))
+            if _njobs > 1 and source_collector is None:
+                global _FORK_EMIT_FN
+                _FORK_EMIT_FN = _emit_bank_chunk
+                try:
+                    _ctx = multiprocessing.get_context('fork')
+                    with concurrent.futures.ProcessPoolExecutor(max_workers=_njobs, mp_context=_ctx) as _ex:
+                        _chunk_res = list(_ex.map(_fork_emit_bank_worker, _tasks))
+                finally:
+                    _FORK_EMIT_FN = None
+            else:
+                _chunk_res = [_emit_bank_chunk(t) for t in _tasks]
+            _by_bank = defaultdict(list)
+            for _b, _cidx, _src in _chunk_res:
+                _by_bank[_b].append((_cidx, _src))
+            for _b in banks_to_emit:
+                _parts = [s for _, s in sorted(_by_bank[_b])]
+                if len(_parts) == 1:
+                    source = _parts[0]
+                else:
+                    # Keep header from chunk 0; strip file header from subsequent chunks
+                    _hdr_end_pat = '#include "generated_decls.h"'
+                    _merged = [_parts[0]]
+                    for _p in _parts[1:]:
+                        _pos = _p.find(_hdr_end_pat)
+                        _merged.append(_p[_pos + len(_hdr_end_pat):] if _pos >= 0 else _p)
+                    source = "\n".join(_merged)
+                _syms = collect_bank_symbols(source)
+                symbol_pcs = {
+                    (entry.name or f"bank_{_b:02X}_{entry.start & 0xFFFF:04X}"): entry.start & 0xFFFF
+                    for entry in entries_by_bank.get(_b, ())
+                }
+                symbol_pcs.update({
+                    name: pc24 & 0xFFFF
+                    for name, (pc24, _modes, _interrupt) in host_alias_entries.items()
+                    if ((pc24 >> 16) & 0xFF) == _b
+                })
+                names, _changes = write_bank_translation_units(
+                    staging, _b, symbol_pcs, source,
+                    threshold_bytes=max(0, int(shard_threshold_bytes)),
+                    pc_span=max(0, int(shard_pc_span)))
+                new_bank_outputs[f'{_b:02X}'] = list(names)
+                new_bank_symbols[f'{_b:02X}'] = _syms
+                planned_bank_outputs.update(names)
+                emitted_banks += 1
 
         planned = {
             *planned_bank_outputs,
             "generated_decls.h",
+            "recomp_helpers.h",
             "dispatch_v2.c",
             "unresolved_stubs_v2.c",
             MODULE_DESCRIPTOR_SOURCE,
@@ -1305,16 +1888,156 @@ def emit_program(*, rom: bytes, parsed, manifest: ProgramManifest,
         for alias_name, (_pc24, modes, _interrupt) in host_alias_entries.items():
             for m, x in modes:
                 decl_names.add(f"{alias_name}_M{m}X{x}")
+        decl_lines.extend([
+            "uint8 recomp_nz8(CpuState *cpu, uint8 v);",
+            "uint16 recomp_nz16(CpuState *cpu, uint16 v);",
+            "uint8 recomp_adc8(CpuState *cpu, uint8 L, uint8 R);",
+            "uint16 recomp_adc16(CpuState *cpu, uint16 L, uint16 R);",
+            "uint8 recomp_sbc8(CpuState *cpu, uint8 L, uint8 R);",
+            "uint16 recomp_sbc16(CpuState *cpu, uint16 L, uint16 R);",
+            "void recomp_cmp8(CpuState *cpu, uint8 L, uint8 R);",
+            "void recomp_cmp16(CpuState *cpu, uint16 L, uint16 R);",
+            "uint8 recomp_asl8(CpuState *cpu, uint8 v);",
+            "uint16 recomp_asl16(CpuState *cpu, uint16 v);",
+            "uint8 recomp_lsr8(CpuState *cpu, uint8 v);",
+            "uint16 recomp_lsr16(CpuState *cpu, uint16 v);",
+            "uint8 recomp_rol8(CpuState *cpu, uint8 v);",
+            "uint16 recomp_rol16(CpuState *cpu, uint16 v);",
+            "uint8 recomp_ror8(CpuState *cpu, uint8 v);",
+            "uint16 recomp_ror16(CpuState *cpu, uint16 v);",
+            "void recomp_bit8(CpuState *cpu, uint8 m, int imm);",
+            "void recomp_bit16(CpuState *cpu, uint16 m, int imm);",
+            "void recomp_inc_a(CpuState *cpu, int d);",
+            "void recomp_inc_x(CpuState *cpu, int d);",
+            "void recomp_inc_y(CpuState *cpu, int d);",
+            "void recomp_incmem8(CpuState *cpu, uint8 b, uint16 a, int d);",
+            "void recomp_incmem16(CpuState *cpu, uint8 b, uint16 a, int d);",
+            "void recomp_incmem16_lin(CpuState *cpu, uint8 b, uint16 a, int d);",
+            "void recomp_rep(CpuState *cpu, uint8 m);",
+            "void recomp_sep(CpuState *cpu, uint8 m);",
+            "void recomp_pha8(CpuState *cpu);",
+            "void recomp_pha16(CpuState *cpu);",
+            "void recomp_phav(CpuState *cpu);",
+            "void recomp_phx8(CpuState *cpu);",
+            "void recomp_phx16(CpuState *cpu);",
+            "void recomp_phxv(CpuState *cpu);",
+            "void recomp_phy8(CpuState *cpu);",
+            "void recomp_phy16(CpuState *cpu);",
+            "void recomp_phyv(CpuState *cpu);",
+            "void recomp_php(CpuState *cpu);",
+            "void recomp_phb(CpuState *cpu);",
+            "void recomp_phk(CpuState *cpu);",
+            "void recomp_phd(CpuState *cpu);",
+            "void recomp_pla8(CpuState *cpu);",
+            "void recomp_pla16(CpuState *cpu);",
+            "void recomp_plav(CpuState *cpu);",
+            "void recomp_plx8(CpuState *cpu);",
+            "void recomp_plx16(CpuState *cpu);",
+            "void recomp_plxv(CpuState *cpu);",
+            "void recomp_ply8(CpuState *cpu);",
+            "void recomp_ply16(CpuState *cpu);",
+            "void recomp_plyv(CpuState *cpu);",
+            "void recomp_plp(CpuState *cpu);",
+            "void recomp_plb(CpuState *cpu);",
+            "void recomp_pld(CpuState *cpu);",
+            "void recomp_charge(CpuState *cpu, uint32 cyc);",
+            "void recomp_charge_const(CpuState *cpu, uint32 cyc, uint32 mcyc);",
+            "void recomp_charge1(CpuState *cpu);",
+            "void recomp_charge_d(CpuState *cpu);",
+            "RecompReturn recomp_rti(CpuState *cpu);",
+            "RecompReturn recomp_ret(CpuState *cpu, uint8 fsz, uint32 src24, uint16 entry_s, uint8 hrv, uint32 host_ret_pc24);",
+            "RecompReturn recomp_tail(CpuState *cpu, RecompReturn (*fn)(CpuState *), uint16 entry_s, uint8 hrv, uint32 host_ret_pc24);",
+            "RecompReturn recomp_jsr(CpuState *cpu, uint16 ret16, uint16 tgt16, uint32 site24, RecompReturn (*f0)(CpuState *), RecompReturn (*f1)(CpuState *), RecompReturn (*f2)(CpuState *), RecompReturn (*f3)(CpuState *));",
+            "RecompReturn recomp_jsl(CpuState *cpu, uint16 ret16, uint8 push_pb_live, uint32 tgt24, uint32 site24, RecompReturn (*f0)(CpuState *), RecompReturn (*f1)(CpuState *), RecompReturn (*f2)(CpuState *), RecompReturn (*f3)(CpuState *));",
+            "RecompReturn recomp_brk(CpuState *cpu, uint32 site24, int is_cop, uint16 entry_s, uint8 hrv);",
+            "int recomp_poll(CpuState *cpu);",
+            "RecompReturn recomp_yield(CpuState *cpu, uint16 pc16);",
+            "RecompReturn recomp_bal(CpuState *cpu, uint16 pc16, uint32 site24, uint16 entry_s, uint8 hrv);",
+            "RecompReturn recomp_skip(RecompReturn r);",
+            "void recomp_rmiss(CpuState *cpu, uint32 res);",
+            "uint8 recomp_r8_d(CpuState *cpu, uint16 off);",
+            "uint16 recomp_r16_d(CpuState *cpu, uint16 off);",
+            "void recomp_w8_d(CpuState *cpu, uint16 off, uint8 v);",
+            "void recomp_w16_d(CpuState *cpu, uint16 off, uint16 v);",
+            "uint8 recomp_r8_s(CpuState *cpu, uint16 off);",
+            "uint16 recomp_r16_s(CpuState *cpu, uint16 off);",
+            "void recomp_w8_s(CpuState *cpu, uint16 off, uint8 v);",
+            "void recomp_w16_s(CpuState *cpu, uint16 off, uint16 v);",
+            "uint8 recomp_r8_a(CpuState *cpu, uint16 off);",
+            "uint16 recomp_r16_a(CpuState *cpu, uint16 off);",
+            "void recomp_w8_a(CpuState *cpu, uint16 off, uint8 v);",
+            "void recomp_w16_a(CpuState *cpu, uint16 off, uint16 v);",
+            "uint8 recomp_r8_ax(CpuState *cpu, uint16 off);",
+            "uint16 recomp_r16_ax(CpuState *cpu, uint16 off);",
+            "void recomp_w8_ax(CpuState *cpu, uint16 off, uint8 v);",
+            "void recomp_w16_ax(CpuState *cpu, uint16 off, uint16 v);",
+            "uint8 recomp_r8_ay(CpuState *cpu, uint16 off);",
+            "uint16 recomp_r16_ay(CpuState *cpu, uint16 off);",
+            "void recomp_w8_ay(CpuState *cpu, uint16 off, uint8 v);",
+            "void recomp_w16_ay(CpuState *cpu, uint16 off, uint16 v);",
+            "uint8 recomp_r8_lx(CpuState *cpu, uint32 a24);",
+            "uint16 recomp_r16_lx(CpuState *cpu, uint32 a24);",
+            "void recomp_w8_lx(CpuState *cpu, uint32 a24, uint8 v);",
+            "void recomp_w16_lx(CpuState *cpu, uint32 a24, uint16 v);",
+            "void recomp_xce(CpuState *cpu);",
+
+        ])
         for sym in sorted(decl_names):
             decl_lines.append(f"RecompReturn {sym}(CpuState *cpu);")
         decl_lines.append("")
-        write_if_changed(staging / "generated_decls.h", "\n".join(decl_lines))
+        _decls_txt = "\n".join(decl_lines)
+        write_if_changed(staging / "generated_decls.h", _decls_txt)
+        _slim_tu_decls(staging, _decls_txt, [staging / n for n in sorted(planned_bank_outputs)])
+        _wram_live_pcs = set()
+        for _bn in planned_bank_outputs:
+            if _bn.startswith("bank7e") or _bn.startswith("bank7f"):
+                _bk = 0x7E if _bn.startswith("bank7e") else 0x7F
+                _txt = (staging / _bn).read_text(encoding="utf-8", errors="ignore")
+                for _m in re.finditer(r"cpu_read16\(cpu, cpu->PB, 0x([0-9a-fA-F]+)u\)", _txt):
+                    _a = int(_m.group(1), 16)
+                    _wram_live_pcs.add((_bk << 16) | (_a & 0xFFFF))
+                    _wram_live_pcs.add((_bk << 16) | ((_a + 1) & 0xFFFF))
+                for _m in re.finditer(r"cpu_read8\(cpu, cpu->PB, 0x([0-9a-fA-F]+)u\)", _txt):
+                    _a = int(_m.group(1), 16)
+                    _wram_live_pcs.add((_bk << 16) | (_a & 0xFFFF))
+                for _m in re.finditer(r"cpu_read16\(cpu, 0x7[efEF], \(uint16\)\(0x([0-9a-fA-F]+)\)\)", _txt):
+                    _a = int(_m.group(1), 16)
+                    _wram_live_pcs.add((_bk << 16) | (_a & 0xFFFF))
+                    _wram_live_pcs.add((_bk << 16) | ((_a + 1) & 0xFFFF))
+                for _m in re.finditer(r"cpu_read8\(cpu, 0x7[efEF], \(uint16\)\(0x([0-9a-fA-F]+)\)\)", _txt):
+                    _a = int(_m.group(1), 16)
+                    _wram_live_pcs.add((_bk << 16) | (_a & 0xFFFF))
+        if pure_native:
+            _re_ind_tail7 = re.compile(r"cpu_dispatch_indirect_tail\((cpu,[^;]+?),\s*\d+\)")
+            _re_ind_call5 = re.compile(r"cpu_dispatch_indirect_call\((cpu,\s*[^,]+,\s*[^,]+),\s*\d+,\s*\d+\)")
+            _re_bal5 = re.compile(r"recomp_bal\(cpu,\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^\)]+)\)")
+            for _bname in planned_bank_outputs:
+                _bp = staging / _bname
+                if not _bp.exists():
+                    continue
+                _btxt = _bp.read_text()
+                _btxt = _btxt.replace("cpu_dispatch_indirect_tail6(", "recomp_aot_tail(")
+                _btxt = _re_ind_tail7.sub(r"recomp_aot_tail(\1)", _btxt)
+                _btxt = _re_ind_call5.sub(r"recomp_aot_call(\1)", _btxt)
+                _out_lines = []
+                _prev_ret = False
+                for _ln in _btxt.splitlines(True):
+                    _st = _ln.strip()
+                    if _prev_ret and _st.startswith("return recomp_bal("):
+                        continue
+                    if "recomp_bal(" in _ln:
+                        _ln = _re_bal5.sub(r"recomp_aot_tail(cpu, (((uint32)cpu->PB << 16) | (\1)), \2, \3, \4, _host_return_pc24)", _ln)
+                    _out_lines.append(_ln)
+                    _prev_ret = _st.startswith("return recomp_brk(")
+                _bp.write_text("".join(_out_lines))
         write_if_changed(
             staging / "dispatch_v2.c",
             emit_dispatch_table(manifest, emitted, name_for_pc, inline_arg_map,
                                 ram_routines=_collect_ram_routines(parsed),
-                                module_prefix=module_prefix) +
-            emit_aot_resume_table(staging / name for name in planned_bank_outputs))
+                                node_max_pc=(lambda _d: [(_d.__setitem__(k.pc24, max(_d.get(k.pc24, 0), n.max_pc24))) for k, n in manifest.nodes.items()] and _d or _d)({}),
+                                module_prefix=module_prefix,
+                                wram_live_operand_pcs=_wram_live_pcs) +
+            (emit_aot_resume_table(staging / name for name in planned_bank_outputs) if aot_resume else "\nconst AotResumeEntry g_aot_resume_table[1] = {{0u, 0u, NULL}};\nconst unsigned g_aot_resume_count = 0u;\n"))
         if mod_hook_decls:
             write_if_changed(staging / MOD_HOOK_SOURCE,
                              emit_mod_hook_table(mod_hook_decls, module_prefix))

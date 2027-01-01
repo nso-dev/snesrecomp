@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 # `RecompReturn Foo_M1X1(CpuState *cpu) {` -- a body, brace required.
 _DEFINITION_RE = re.compile(
     r'^(?:RecompReturn|void)\s+([A-Za-z0-9_]+_M[01]X[01])\s*'
-    r'\(CpuState\s*\*cpu\)\s*\{', re.MULTILINE)
+    r'\(CpuState\s*\*cpu\)\s*(?:\{|__attribute__\(\(alias\("[^"]+"\)\)\);)', re.MULTILINE)
 # `Foo_M1X1(cpu)` -- a call. Requiring the argument keeps prose out: the
 # emitter writes variant names into comments ("tail-call past end: into
 # Foo_M0X1 at $8123") that are not references to anything.

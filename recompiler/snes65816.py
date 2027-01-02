@@ -149,9 +149,15 @@ def rom_offset(bank: int, addr: int) -> int:
         f"address ${bank:02X}:{addr:04X} is WRAM, not ROM")
     if _active_rom_mapping == ROM_MAP_SA1:
         if bank >= 0xC0:
-            return ((bank - 0xC0) << 16) | addr
-        assert bank & 0x7F < 0x40 and addr >= 0x8000, "not a SA-1 ROM window"
-        return (0x200000 if bank & 0x80 else 0) | ((bank & 0x3F) << 15) | (addr & 0x7FFF)
+            offset = ((bank - 0xC0) << 16) | addr
+        else:
+            assert bank & 0x7F < 0x40 and addr >= 0x8000, "not a SA-1 ROM window"
+            offset = (0x200000 if bank & 0x80 else 0) | ((bank & 0x3F) << 15) | (addr & 0x7FFF)
+        size = recorded_length(_mapping_image_size)
+        if size > 0:
+            while offset >= size:
+                offset -= 1 << ((offset ^ (size - 1)).bit_length() - 1)
+        return offset
     if _active_rom_mapping == ROM_MAP_SDD1_EXLOROM:
         if 0xC0 <= bank <= 0xFF:
             page = SDD1_MMC_DEFAULT_PAGES[(bank >> 4) & 3]

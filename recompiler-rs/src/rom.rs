@@ -14,7 +14,7 @@ pub enum RomMapping {
     LoRom,
     HiRom,
     ExHiRom(usize),
-    Sa1,
+    Sa1(usize),
     Sdd1ExLoRom,
 }
 
@@ -25,7 +25,7 @@ pub fn execution_mirror_bank(mapping: RomMapping, bank: u32) -> Option<u32> {
     if mapping == RomMapping::HiRom {
         return (!matches!(bank & 0xff, 0x7e | 0x7f | 0xfe | 0xff)).then_some((bank & 0xff) ^ 0x80);
     }
-    if matches!(mapping, RomMapping::Sa1 | RomMapping::ExHiRom(_)) {
+    if matches!(mapping, RomMapping::Sa1(_) | RomMapping::ExHiRom(_)) {
         return None;
     }
     let bank = bank & 0xFF;
@@ -106,7 +106,7 @@ pub fn detect_rom_mapping(data: &[u8]) -> RomMapping {
         && crate::source_reads::byte(data, 0x7fd5) == 0x23
         && matches!(crate::source_reads::byte(data, 0x7fd6), 0x34 | 0x35)
     {
-        return RomMapping::Sa1;
+        return RomMapping::Sa1(data.len());
     }
     let lorom_score = header_score(data, 0x7FC0, 0);
     let hirom_score = header_score(data, 0xFFC0, 1);
@@ -121,7 +121,7 @@ pub fn detect_rom_mapping(data: &[u8]) -> RomMapping {
 
 pub fn vector_table_offset(data: &[u8]) -> usize {
     match detect_rom_mapping(data) {
-        RomMapping::LoRom | RomMapping::Sdd1ExLoRom | RomMapping::Sa1 => 0x7FE0,
+        RomMapping::LoRom | RomMapping::Sdd1ExLoRom | RomMapping::Sa1(_) => 0x7FE0,
         RomMapping::ExHiRom(_) => 0x40FFE0,
         RomMapping::HiRom => 0xFFE0,
     }
@@ -158,17 +158,24 @@ pub fn rom_offset(mapping: RomMapping, bank: u32, addr: u32) -> usize {
         "WRAM address has no ROM offset"
     );
     match mapping {
-        RomMapping::Sa1 => {
-            if bank >= 0xc0 {
-                return (((bank - 0xc0) << 16) | addr) as usize;
+        RomMapping::Sa1(size) => {
+            let mut offset = if bank >= 0xc0 {
+                (((bank - 0xc0) << 16) | addr) as usize
+            } else {
+                assert!(
+                    (bank & 0x7f) < 0x40 && addr >= 0x8000,
+                    "not a SA-1 ROM window"
+                );
+                ((if bank & 0x80 != 0 { 0x200000 } else { 0 })
+                    | ((bank & 0x3f) << 15)
+                    | (addr & 0x7fff)) as usize
+            };
+            if size > 0 {
+                while offset >= size {
+                    offset -= 1usize << (offset ^ (size - 1)).ilog2();
+                }
             }
-            assert!(
-                (bank & 0x7f) < 0x40 && addr >= 0x8000,
-                "not a SA-1 ROM window"
-            );
-            ((if bank & 0x80 != 0 { 0x200000 } else { 0 })
-                | ((bank & 0x3f) << 15)
-                | (addr & 0x7fff)) as usize
+            offset
         }
         RomMapping::Sdd1ExLoRom if (0xC0..=0xFF).contains(&bank) => {
             let page = SDD1_MMC_DEFAULT_PAGES[((bank >> 4) & 3) as usize];
@@ -203,7 +210,7 @@ pub fn is_rom_address(mapping: RomMapping, bank: u32, addr: u32) -> bool {
         return false;
     }
     match mapping {
-        RomMapping::Sa1 => bank >= 0xc0 || ((bank & 0x7f) < 0x40 && addr >= 0x8000),
+        RomMapping::Sa1(_) => bank >= 0xc0 || ((bank & 0x7f) < 0x40 && addr >= 0x8000),
         RomMapping::Sdd1ExLoRom if (0xC0..=0xFF).contains(&bank) => true,
         RomMapping::Sdd1ExLoRom | RomMapping::LoRom => {
             addr >= 0x8000 && !(0x40..0x80).contains(&bank)

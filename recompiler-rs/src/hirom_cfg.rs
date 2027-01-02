@@ -249,6 +249,6 @@ mod tests {
         assert_eq!(execution_mirror_bank(RomMapping::HiRom, 0xc0), Some(0x40));
         assert_eq!(execution_mirror_bank(RomMapping::HiRom, 0), Some(0x80));
         assert_eq!(execution_mirror_bank(RomMapping::HiRom, 0xfe), None);
-        assert_eq!(execution_mirror_bank(RomMapping::Sa1, 0), None);
+        assert_eq!(execution_mirror_bank(RomMapping::Sa1(0x400000), 0), None);
     }
 }

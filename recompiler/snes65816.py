@@ -260,7 +260,7 @@ class Insn:
     __slots__ = ('addr', 'opcode', 'mnem', 'mode', 'operand', 'length',
                  'dispatch_entries', 'dispatch_kind', 'dispatch_idx_reg',
                  'dispatch_table_bases', 'dispatch_index_bias',
-                 'm_flag', 'x_flag', 'dispatch_terminal',
+                 'm_flag', 'x_flag', 'dispatch_terminal', 'dispatch_forced_m', 'dispatch_forced_x', 'dispatch_post_p_ops',
                  'dispatch_call', 'dispatch_pushed_call',
                  'dispatch_pushed_call_frame_size',
                  'dispatch_return_pc', 'dispatch_return_m', 'dispatch_return_x',

@@ -692,6 +692,233 @@ def _reject_unimplemented_pointer_mode(auth, site_pc24, insn, consumer):
         f"the target is derived from a return address, it is a function of "
         f"the CALLER and no indexed target list at this site can express it.")
 
+
+def _autorecover_pha_rts_rtl(rom: bytes, bank: int, graph, key, insn,
+                             data_regions=()):
+    """Auto-detect push-then-RTS and push-then-RTL table dispatch at a PHA.
+
+    Recognizes:
+      1) 16-bit table + RTS:  LDA $tbl,X/Y ; [DEC A] ; PHA ; [SEP/REP]* ; RTS
+      2) 16-bit table + RTL:  PHK ; LDA $tbl,X/Y ; [DEC A] ; PHA ; [SEP/REP]* ; RTL
+                              or LDA $tbl,X/Y ; [DEC A] ; PHK ; PHA ; [SEP/REP]* ; RTL
+      3) Split 8-bit hi/lo + RTS:
+                              LDA $hi,X/Y ; PHA ; LDA $lo,X/Y ; PHA ; [SEP/REP]* ; RTS
+      4) Split 8-bit bank/hi/lo + RTL:
+                              LDA $bk,X/Y ; PHA ; LDA $hi,X/Y ; PHA ; LDA $lo,X/Y ; PHA ; [SEP/REP]* ; RTL
+
+    Returns (entries, idx_reg, kind, table_bases, target_m, target_x, post_p_ops)
+    or None if the PHA is not a recognized table dispatch.
+    """
+    from snes65816 import ABS_X, ABS_Y, ACC
+    pc16 = insn.addr & 0xFFFF
+    try:
+        pha_off = lorom_offset(bank, pc16)
+    except (AssertionError, ValueError):
+        return None
+    rom_len = image_length(rom)
+    if pha_off < 0 or pha_off >= rom_len:
+        return None
+
+    # Walk linear predecessors in graph (up to 3 insns back)
+    preds = []
+    cur = key
+    for _ in range(3):
+        ps = [di for di in graph.insns.values() if cur in di.successors]
+        if len(ps) != 1:
+            break
+        p = ps[0]
+        if ((p.key.pc & 0xFFFF) + p.insn.length) & 0xFFFF != (cur.pc & 0xFFFF):
+            break
+        preds.append(p.insn)
+        cur = p.key
+
+    if not preds:
+        return None
+
+    # Check predecessor pattern: [PHK?] [DEC A?] LDA $tbl,X/Y
+    idx_reg = None
+    first_table = None
+    has_dec = False
+    has_phk = False
+    p_idx = 0
+    if p_idx < len(preds) and preds[p_idx].mnem == 'PHK':
+        has_phk = True
+        p_idx += 1
+    if p_idx < len(preds) and preds[p_idx].mnem == 'DEC' and preds[p_idx].mode == ACC:
+        has_dec = True
+        p_idx += 1
+    if p_idx < len(preds) and preds[p_idx].mnem == 'LDA' and preds[p_idx].mode in (ABS_X, ABS_Y):
+        lda_insn = preds[p_idx]
+        idx_reg = 'Y' if lda_insn.mode == ABS_Y else 'X'
+        first_table = lda_insn.operand & 0xFFFF
+        p_idx += 1
+        if not has_phk and p_idx < len(preds) and preds[p_idx].mnem == 'PHK':
+            has_phk = True
+    else:
+        return None
+
+    def _scan_post_p_and_ret(off: int, cur_m: int, cur_x: int):
+        ops = []
+        m, x = cur_m & 1, cur_x & 1
+        for _ in range(3):
+            if off >= rom_len:
+                return None
+            b = rom[off]
+            if b == 0xE2 and off + 1 < rom_len:  # SEP #imm
+                imm = rom[off + 1]
+                ops.append(("sep", imm))
+                if imm & 0x20:
+                    m = 1
+                if imm & 0x10:
+                    x = 1
+                off += 2
+            elif b == 0xC2 and off + 1 < rom_len:  # REP #imm
+                imm = rom[off + 1]
+                ops.append(("rep", imm))
+                if imm & 0x20:
+                    m = 0
+                if imm & 0x10:
+                    x = 0
+                off += 2
+            elif b == 0x60:  # RTS
+                return ("short", m, x, tuple(ops))
+            elif b == 0x6B:  # RTL
+                return ("long", m, x, tuple(ops))
+            else:
+                return None
+        return None
+
+    m_now = insn.m_flag & 1
+    x_now = insn.x_flag & 1
+    expected_lda_op = 0xB9 if idx_reg == 'Y' else 0xBD
+
+    # Case A: 16-bit accumulator word table (LDA tbl,X/Y ; [DEC A] ; PHA ; [SEP/REP]* ; RTS|RTL)
+    if m_now == 0:
+        tail = _scan_post_p_and_ret(pha_off + 1, m_now, x_now)
+        if tail is None:
+            return None
+        kind, tm, tx, post_ops = tail
+        if kind == "long" and not has_phk:
+            return None
+        if not is_rom_address(bank, first_table):
+            return None
+        # Read 16-bit entries from first_table
+        entries = []
+        for i in range(256):
+            addr = (first_table + i * 2) & 0xFFFF
+            if addr < first_table:
+                break
+            try:
+                toff = lorom_offset(bank, addr)
+            except (AssertionError, ValueError):
+                break
+            if toff + 2 > rom_len:
+                break
+            raw = rom[toff] | (rom[toff + 1] << 8)
+            if raw == 0:
+                entries.append(0)
+                continue
+            tgt16 = raw if has_dec else ((raw + 1) & 0xFFFF)
+            if not is_rom_address(bank, tgt16):
+                break
+            if _addr_in_data_regions(data_regions, bank, tgt16):
+                break
+            if _dispatch_target_is_padding(rom, bank, tgt16):
+                break
+            if first_table <= tgt16 < first_table + (i + 1) * 2:
+                break
+            entries.append((bank << 16) | tgt16)
+        while entries and entries[-1] == 0:
+            entries.pop()
+        if not entries:
+            return None
+        return (entries, idx_reg, kind, (first_table,), tm, tx, post_ops)
+
+    # Case B: 8-bit accumulator split byte tables (hi/lo -> RTS, or bk/hi/lo -> RTL)
+    if has_dec or has_phk:
+        return None
+    if pha_off + 5 > rom_len:
+        return None
+    if rom[pha_off + 1] != expected_lda_op or rom[pha_off + 4] != 0x48:
+        return None
+    second_table = rom[pha_off + 2] | (rom[pha_off + 3] << 8)
+    # Check if a 3rd LDA+PHA follows (bk/hi/lo -> RTL)
+    if (pha_off + 9 <= rom_len
+            and rom[pha_off + 5] == expected_lda_op
+            and rom[pha_off + 8] == 0x48):
+        third_table = rom[pha_off + 6] | (rom[pha_off + 7] << 8)
+        tail = _scan_post_p_and_ret(pha_off + 9, m_now, x_now)
+        if tail is None or tail[0] != "long":
+            return None
+        kind, tm, tx, post_ops = tail
+        bk_tbl, hi_tbl, lo_tbl = first_table, second_table, third_table
+        if not (is_rom_address(bank, bk_tbl) and is_rom_address(bank, hi_tbl) and is_rom_address(bank, lo_tbl)):
+            return None
+        entries = []
+        for i in range(256):
+            try:
+                bo = lorom_offset(bank, (bk_tbl + i) & 0xFFFF)
+                ho = lorom_offset(bank, (hi_tbl + i) & 0xFFFF)
+                lo = lorom_offset(bank, (lo_tbl + i) & 0xFFFF)
+            except (AssertionError, ValueError):
+                break
+            if max(bo, ho, lo) >= rom_len:
+                break
+            tb = rom[bo]
+            raw16 = (rom[ho] << 8) | rom[lo]
+            if tb == 0 and raw16 == 0:
+                entries.append(0)
+                continue
+            tgt16 = (raw16 + 1) & 0xFFFF
+            if not is_rom_address(tb, tgt16):
+                break
+            if _addr_in_data_regions(data_regions, tb, tgt16):
+                break
+            if _dispatch_target_is_padding(rom, tb, tgt16):
+                break
+            entries.append((tb << 16) | tgt16)
+        while entries and entries[-1] == 0:
+            entries.pop()
+        if not entries:
+            return None
+        return (entries, idx_reg, "long", (lo_tbl, hi_tbl, bk_tbl), tm, tx, post_ops)
+
+    # 2-table hi/lo -> RTS
+    tail = _scan_post_p_and_ret(pha_off + 5, m_now, x_now)
+    if tail is None or tail[0] != "short":
+        return None
+    kind, tm, tx, post_ops = tail
+    hi_tbl, lo_tbl = first_table, second_table
+    if not (is_rom_address(bank, hi_tbl) and is_rom_address(bank, lo_tbl)):
+        return None
+    entries = []
+    for i in range(256):
+        try:
+            ho = lorom_offset(bank, (hi_tbl + i) & 0xFFFF)
+            lo = lorom_offset(bank, (lo_tbl + i) & 0xFFFF)
+        except (AssertionError, ValueError):
+            break
+        if max(ho, lo) >= rom_len:
+            break
+        raw16 = (rom[ho] << 8) | rom[lo]
+        if raw16 == 0:
+            entries.append(0)
+            continue
+        tgt16 = (raw16 + 1) & 0xFFFF
+        if not is_rom_address(bank, tgt16):
+            break
+        if _addr_in_data_regions(data_regions, bank, tgt16):
+            break
+        if _dispatch_target_is_padding(rom, bank, tgt16):
+            break
+        entries.append((bank << 16) | tgt16)
+    while entries and entries[-1] == 0:
+        entries.pop()
+    if not entries:
+        return None
+    return (entries, idx_reg, "short", (lo_tbl, hi_tbl), tm, tx, post_ops)
+
+
 def _resolve_indirect_dispatch_targets(rom: bytes, bank: int, insn,
                                        auth: dict) -> Optional[List[int]]:
     """Read N dispatch targets from ROM per the cfg `indirect_dispatch`
@@ -2913,27 +3140,42 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
         if insn.mnem == 'PHA':
             site_pc24 = (bank << 16) | pc
             auth = (indirect_dispatch or {}).get(site_pc24)
-            if auth is not None:
-                _reject_unimplemented_pointer_mode(
-                    auth, site_pc24, insn, 'PHA RTS-stack')
-                entries = _resolve_indirect_dispatch_targets(
-                    rom, bank, insn, auth)
-                if entries is not None:
+            auto_pha = None
+            if auth is None:
+                auto_pha = _autorecover_pha_rts_rtl(
+                    rom, bank, graph, key, insn, data_regions=data_regions)
+            if auth is not None or auto_pha is not None:
+                if auth is not None:
+                    _reject_unimplemented_pointer_mode(
+                        auth, site_pc24, insn, 'PHA RTS-stack')
+                    entries = _resolve_indirect_dispatch_targets(
+                        rom, bank, insn, auth)
+                    dkind = _dispatch_kind(insn, auth.get('table_bases', ()))
+                    didx = auth['idx_reg']
+                    dtables = tuple(auth.get('table_bases', ()) or ())
+                    dm = int(auth.get('forced_m', 1)) & 1
+                    dx = int(auth.get('forced_x', 1)) & 1
+                    dpost = tuple(auth.get('post_p_ops', (('sep', 0x30),)))
+                else:
+                    entries, didx, dkind, dtables, dm, dx, dpost = auto_pha
+                if entries:
                     insn.dispatch_entries = entries
-                    insn.dispatch_kind = _dispatch_kind(
-                        insn, auth.get('table_bases', ()))
-                    insn.dispatch_idx_reg = auth['idx_reg']
-                    insn.dispatch_table_bases = tuple(auth.get('table_bases', ()) or ())
+                    insn.dispatch_kind = dkind
+                    insn.dispatch_idx_reg = didx
+                    insn.dispatch_table_bases = dtables
                     insn.dispatch_terminal = True
+                    insn.dispatch_forced_m = dm
+                    insn.dispatch_forced_x = dx
+                    insn.dispatch_post_p_ops = dpost
                     labeled_succ = []
                     for e in entries:
                         if e is None or e == 0:
                             continue
                         eb = (e >> 16) & 0xFF
                         e16 = e & 0xFFFF
-                        if eb == bank and is_rom_address(eb, e16):
+                        if (dkind == 'long' or eb == bank) and is_rom_address(eb, e16):
                             labeled_succ.append(
-                                (DecodeKey(addr24(eb, e16), 1, 1, ()),
+                                (DecodeKey(addr24(eb, e16), dm, dx, ()),
                                  'jump'))
                     succ = [k for (k, _) in labeled_succ]
                     graph.insns[key] = DecodedInsn(key=key, insn=insn,

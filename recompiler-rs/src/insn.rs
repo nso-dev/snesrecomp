@@ -138,6 +138,8 @@ pub struct Insn {
     pub dispatch_idx_reg: Option<char>,
     pub dispatch_table_bases: Vec<u32>,
     pub dispatch_terminal: bool,
+    pub dispatch_forced_m: u8,
+    pub dispatch_forced_x: u8,
     /// Indirect transfer has call semantics: handlers are separate demands
     /// and execution may resume at the caller continuation.
     pub dispatch_call: bool,
@@ -193,6 +195,8 @@ impl Insn {
             dispatch_idx_reg: None,
             dispatch_table_bases: Vec::new(),
             dispatch_terminal: false,
+            dispatch_forced_m: 1,
+            dispatch_forced_x: 1,
             dispatch_call: false,
             dispatch_pointer_match: false,
             dispatch_popped_call_frame: false,

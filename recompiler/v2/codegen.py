@@ -1453,10 +1453,13 @@ def _emit_indirect_dispatch(insn) -> List[str]:
                 "  /* absolute indirect dispatch: switch on the loaded pointer */"
             )
         if is_rts_stack_dispatch:
-            lines.append("  {")
-            for stmt in emitter_helpers.modify_p_via_mirrors(0x30, "sep"):
-                lines.append(f"    {stmt}")
-            lines.append("  }")
+            _post_ops = getattr(insn, 'dispatch_post_p_ops', (('sep', 0x30),))
+            if _post_ops:
+                lines.append("  {")
+                for _op_kind, _op_imm in _post_ops:
+                    for stmt in emitter_helpers.modify_p_via_mirrors(_op_imm, _op_kind):
+                        lines.append(f"    {stmt}")
+                lines.append("  }")
         lines.append("  switch (_target) {")
         # Multiple table slots may resolve to the same target PC (e.g., a
         # dispatch table with shared/default handlers). The switch keys
@@ -1644,10 +1647,13 @@ def _emit_indirect_dispatch(insn) -> List[str]:
             f"{idx_field} is byte offset, divide back to logical index */"
         )
     if is_rts_stack_dispatch:
-        lines.append("  {")
-        for stmt in emitter_helpers.modify_p_via_mirrors(0x30, "sep"):
-            lines.append(f"    {stmt}")
-        lines.append("  }")
+        _post_ops = getattr(insn, 'dispatch_post_p_ops', (('sep', 0x30),))
+        if _post_ops:
+            lines.append("  {")
+            for _op_kind, _op_imm in _post_ops:
+                for stmt in emitter_helpers.modify_p_via_mirrors(_op_imm, _op_kind):
+                    lines.append(f"    {stmt}")
+            lines.append("  }")
     # An index outside the recovered target list is a coverage gap, not an
     # unknowable transfer: the live pointer is still readable. Route it to the
     # interpreter tier (which itself falls back to the balanced abandon on a

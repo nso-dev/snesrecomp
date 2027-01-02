@@ -816,7 +816,7 @@ fn dispatch_target_key(
     // The decoded PHA tail dispatcher consumes PHA; SEP #$30; RTS as one
     // transfer. Its handlers receive the post-SEP widths, not PHA's widths.
     let (m, x) = if insn.mnem == "PHA" && insn.dispatch_terminal {
-        (1, 1)
+        (insn.dispatch_forced_m & 1, insn.dispatch_forced_x & 1)
     } else {
         (insn.m_flag, insn.x_flag)
     };

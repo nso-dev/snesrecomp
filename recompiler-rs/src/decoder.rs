@@ -814,6 +814,263 @@ fn autorecover_local_stride_runway(
 /// dispatch pointer. Port of `_autorecover_indirect_dp`.
 /// Read N dispatch targets from ROM per an `Auth`. Port of
 /// `_resolve_indirect_dispatch_targets`.
+
+struct AutoPhaDispatch {
+    entries: Vec<u32>,
+    idx_reg: char,
+    kind: &'static str,
+    table_bases: Vec<u32>,
+    target_m: u8,
+    target_x: u8,
+}
+
+fn scan_pha_post_p_and_ret(
+    rom: &[u8],
+    mut off: usize,
+    mut m: u8,
+    mut x: u8,
+) -> Option<(&'static str, u8, u8)> {
+    for _ in 0..3 {
+        if !crate::source_reads::available(rom, off + 1) {
+            return None;
+        }
+        let b = crate::source_reads::byte(rom, off);
+        if b == 0xE2 && crate::source_reads::available(rom, off + 2) {
+            let imm = crate::source_reads::byte(rom, off + 1);
+            if (imm & 0x20) != 0 { m = 1; }
+            if (imm & 0x10) != 0 { x = 1; }
+            off += 2;
+        } else if b == 0xC2 && crate::source_reads::available(rom, off + 2) {
+            let imm = crate::source_reads::byte(rom, off + 1);
+            if (imm & 0x20) != 0 { m = 0; }
+            if (imm & 0x10) != 0 { x = 0; }
+            off += 2;
+        } else if b == 0x60 {
+            return Some(("short", m & 1, x & 1));
+        } else if b == 0x6B {
+            return Some(("long", m & 1, x & 1));
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn autorecover_pha_rts_rtl(
+    rom: &[u8],
+    mapping: RomMapping,
+    bank: u32,
+    graph: &FunctionDecodeGraph,
+    key: &DecodeKey,
+    insn: &Insn,
+    data_regions: Option<&[(u32, u32, u32)]>,
+    reloc: &[RelocRegion],
+) -> Option<AutoPhaDispatch> {
+    let pc16 = insn.addr & 0xFFFF;
+    let pha_off = try_rom_offset(mapping, bank, pc16, reloc)?;
+    if !crate::source_reads::available(rom, pha_off + 1) {
+        return None;
+    }
+    // Walk up to 3 linear predecessors in graph
+    let mut preds: Vec<&Insn> = Vec::new();
+    let mut cur = key.clone();
+    for _ in 0..3 {
+        let ps: Vec<&DecodedInsn> = graph
+            .insns()
+            .iter()
+            .filter(|di| di.successors.iter().any(|s| s == &cur))
+            .collect();
+        if ps.len() != 1 {
+            break;
+        }
+        let p = ps[0];
+        if ((p.key.pc & 0xFFFF).wrapping_add(p.insn.length as u32) & 0xFFFF) != (cur.pc & 0xFFFF) {
+            break;
+        }
+        preds.push(&p.insn);
+        cur = p.key.clone();
+    }
+    if preds.is_empty() {
+        return None;
+    }
+    let mut has_phk = false;
+    let mut has_dec = false;
+    let mut p_idx = 0usize;
+    if p_idx < preds.len() && preds[p_idx].mnem == "PHK" {
+        has_phk = true;
+        p_idx += 1;
+    }
+    if p_idx < preds.len() && preds[p_idx].mnem == "DEC" && preds[p_idx].mode == Mode::Acc {
+        has_dec = true;
+        p_idx += 1;
+    }
+    if p_idx >= preds.len() || preds[p_idx].mnem != "LDA"
+        || !matches!(preds[p_idx].mode, Mode::AbsX | Mode::AbsY)
+    {
+        return None;
+    }
+    let lda_insn = preds[p_idx];
+    let idx_reg = if lda_insn.mode == Mode::AbsY { 'Y' } else { 'X' };
+    let first_table = lda_insn.operand & 0xFFFF;
+    p_idx += 1;
+    if !has_phk && p_idx < preds.len() && preds[p_idx].mnem == "PHK" {
+        has_phk = true;
+    }
+
+    let m_now = insn.m_flag & 1;
+    let x_now = insn.x_flag & 1;
+    let expected_lda_op = if idx_reg == 'Y' { 0xB9u8 } else { 0xBDu8 };
+
+    // Case A: 16-bit word table
+    if m_now == 0 {
+        let (kind, tm, tx) = scan_pha_post_p_and_ret(rom, pha_off + 1, m_now, x_now)?;
+        if kind == "long" && !has_phk {
+            return None;
+        }
+        if !crate::rom::is_rom_address(mapping, bank, first_table) {
+            return None;
+        }
+        let mut entries: Vec<u32> = Vec::new();
+        for i in 0..256u32 {
+            let addr = (first_table + i * 2) & 0xFFFF;
+            if addr < first_table { break; }
+            let Some(toff) = try_rom_offset(mapping, bank, addr, reloc) else { break; };
+            if !crate::source_reads::available(rom, toff + 2) { break; }
+            let raw = (crate::source_reads::byte(rom, toff) as u32)
+                | ((crate::source_reads::byte(rom, toff + 1) as u32) << 8);
+            if raw == 0 {
+                entries.push(0);
+                continue;
+            }
+            let tgt16 = if has_dec { raw } else { (raw + 1) & 0xFFFF };
+            if !crate::rom::is_rom_address(mapping, bank, tgt16)
+                || addr_in_data_regions(data_regions, bank, tgt16)
+                || dispatch_target_is_padding(rom, mapping, bank, tgt16, reloc)
+                || (tgt16 >= first_table && tgt16 < first_table + (i + 1) * 2)
+            {
+                break;
+            }
+            entries.push((bank << 16) | tgt16);
+        }
+        while entries.last() == Some(&0) { entries.pop(); }
+        if entries.is_empty() { return None; }
+        return Some(AutoPhaDispatch {
+            entries,
+            idx_reg,
+            kind,
+            table_bases: vec![first_table],
+            target_m: tm,
+            target_x: tx,
+        });
+    }
+
+    // Case B: 8-bit split byte tables (hi/lo -> RTS, or bk/hi/lo -> RTL)
+    if has_dec || has_phk || !crate::source_reads::available(rom, pha_off + 5) {
+        return None;
+    }
+    if crate::source_reads::byte(rom, pha_off + 1) != expected_lda_op
+        || crate::source_reads::byte(rom, pha_off + 4) != 0x48
+    {
+        return None;
+    }
+    let second_table = (crate::source_reads::byte(rom, pha_off + 2) as u32)
+        | ((crate::source_reads::byte(rom, pha_off + 3) as u32) << 8);
+
+    // 3-table bk/hi/lo -> RTL
+    if crate::source_reads::available(rom, pha_off + 9)
+        && crate::source_reads::byte(rom, pha_off + 5) == expected_lda_op
+        && crate::source_reads::byte(rom, pha_off + 8) == 0x48
+    {
+        let third_table = (crate::source_reads::byte(rom, pha_off + 6) as u32)
+            | ((crate::source_reads::byte(rom, pha_off + 7) as u32) << 8);
+        let (kind, tm, tx) = scan_pha_post_p_and_ret(rom, pha_off + 9, m_now, x_now)?;
+        if kind != "long" { return None; }
+        let (bk_tbl, hi_tbl, lo_tbl) = (first_table, second_table, third_table);
+        if !crate::rom::is_rom_address(mapping, bank, bk_tbl)
+            || !crate::rom::is_rom_address(mapping, bank, hi_tbl)
+            || !crate::rom::is_rom_address(mapping, bank, lo_tbl)
+        {
+            return None;
+        }
+        let mut entries: Vec<u32> = Vec::new();
+        for i in 0..256u32 {
+            let (Some(bo), Some(ho), Some(lo)) = (
+                try_rom_offset(mapping, bank, (bk_tbl + i) & 0xFFFF, reloc),
+                try_rom_offset(mapping, bank, (hi_tbl + i) & 0xFFFF, reloc),
+                try_rom_offset(mapping, bank, (lo_tbl + i) & 0xFFFF, reloc),
+            ) else { break; };
+            if !crate::source_reads::available(rom, bo.max(ho).max(lo) + 1) { break; }
+            let tb = crate::source_reads::byte(rom, bo) as u32;
+            let raw16 = ((crate::source_reads::byte(rom, ho) as u32) << 8)
+                | (crate::source_reads::byte(rom, lo) as u32);
+            if tb == 0 && raw16 == 0 {
+                entries.push(0);
+                continue;
+            }
+            let tgt16 = (raw16 + 1) & 0xFFFF;
+            if !crate::rom::is_rom_address(mapping, tb, tgt16)
+                || addr_in_data_regions(data_regions, tb, tgt16)
+                || dispatch_target_is_padding(rom, mapping, tb, tgt16, reloc)
+            {
+                break;
+            }
+            entries.push((tb << 16) | tgt16);
+        }
+        while entries.last() == Some(&0) { entries.pop(); }
+        if entries.is_empty() { return None; }
+        return Some(AutoPhaDispatch {
+            entries,
+            idx_reg,
+            kind: "long",
+            table_bases: vec![lo_tbl, hi_tbl, bk_tbl],
+            target_m: tm,
+            target_x: tx,
+        });
+    }
+
+    // 2-table hi/lo -> RTS
+    let (kind, tm, tx) = scan_pha_post_p_and_ret(rom, pha_off + 5, m_now, x_now)?;
+    if kind != "short" { return None; }
+    let (hi_tbl, lo_tbl) = (first_table, second_table);
+    if !crate::rom::is_rom_address(mapping, bank, hi_tbl)
+        || !crate::rom::is_rom_address(mapping, bank, lo_tbl)
+    {
+        return None;
+    }
+    let mut entries: Vec<u32> = Vec::new();
+    for i in 0..256u32 {
+        let (Some(ho), Some(lo)) = (
+            try_rom_offset(mapping, bank, (hi_tbl + i) & 0xFFFF, reloc),
+            try_rom_offset(mapping, bank, (lo_tbl + i) & 0xFFFF, reloc),
+        ) else { break; };
+        if !crate::source_reads::available(rom, ho.max(lo) + 1) { break; }
+        let raw16 = ((crate::source_reads::byte(rom, ho) as u32) << 8)
+            | (crate::source_reads::byte(rom, lo) as u32);
+        if raw16 == 0 {
+            entries.push(0);
+            continue;
+        }
+        let tgt16 = (raw16 + 1) & 0xFFFF;
+        if !crate::rom::is_rom_address(mapping, bank, tgt16)
+            || addr_in_data_regions(data_regions, bank, tgt16)
+            || dispatch_target_is_padding(rom, mapping, bank, tgt16, reloc)
+        {
+            break;
+        }
+        entries.push((bank << 16) | tgt16);
+    }
+    while entries.last() == Some(&0) { entries.pop(); }
+    if entries.is_empty() { return None; }
+    Some(AutoPhaDispatch {
+        entries,
+        idx_reg,
+        kind: "short",
+        table_bases: vec![lo_tbl, hi_tbl],
+        target_m: tm,
+        target_x: tx,
+    })
+}
+
 fn resolve_indirect_dispatch_targets(
     rom: &[u8],
     mapping: RomMapping,
@@ -1914,60 +2171,86 @@ pub fn decode_function(
             }
         }
 
-        // cfg indirect_dispatch for RTS-stack PHA dispatchers.
+        // cfg/auto indirect_dispatch for RTS/RTL-stack PHA dispatchers.
         if insn.mnem == "PHA" {
             let site_pc24 = (bank << 16) | pc;
-            if let Some(site) = env.indirect_dispatch.and_then(|m| m.get(&site_pc24)) {
-                if let Some(entries) = resolve_indirect_dispatch_targets(
-                    rom,
-                    mapping,
-                    bank,
-                    &insn,
-                    site.count,
-                    &site.table_bases,
-                    &site.targets,
-                    reloc,
-                ) {
-                    insn.dispatch_entries = Some(entries.clone());
-                    insn.dispatch_kind = Some(
-                        if is_long_dispatch(&insn, &site.table_bases) {
+            let resolved: Option<(Vec<u32>, char, &'static str, Vec<u32>, u8, u8)> =
+                if let Some(site) = env.indirect_dispatch.and_then(|m| m.get(&site_pc24)) {
+                    resolve_indirect_dispatch_targets(
+                        rom,
+                        mapping,
+                        bank,
+                        &insn,
+                        site.count,
+                        &site.table_bases,
+                        &site.targets,
+                        reloc,
+                    )
+                    .map(|entries| {
+                        let kind = if is_long_dispatch(&insn, &site.table_bases) {
                             "long"
                         } else {
                             "short"
-                        }
-                        .to_string(),
-                    );
-                    insn.dispatch_idx_reg = Some(site.idx_reg);
-                    insn.dispatch_table_bases = site.table_bases.clone();
-                    insn.dispatch_terminal = true;
-                    let mut labeled_succ: Vec<(DecodeKey, &'static str)> = Vec::new();
-                    for &e in &entries {
-                        if e == 0 {
-                            continue;
-                        }
-                        let eb = (e >> 16) & 0xFF;
-                        let e16 = e & 0xFFFF;
-                        if eb == bank
-                            && (crate::rom::is_rom_address(mapping, eb, e16)
-                                || addr_in_reloc_region(eb, e16, reloc).is_some())
-                        {
-                            labeled_succ.push((DecodeKey::new(addr24(eb, e16), 1, 1), "jump"));
-                        }
+                        };
+                        (entries, site.idx_reg, kind, site.table_bases.clone(), 1, 1)
+                    })
+                } else {
+                    autorecover_pha_rts_rtl(
+                        rom,
+                        mapping,
+                        bank,
+                        &graph,
+                        &key,
+                        &insn,
+                        data_regions,
+                        reloc,
+                    )
+                    .map(|a| {
+                        (
+                            a.entries,
+                            a.idx_reg,
+                            a.kind,
+                            a.table_bases,
+                            a.target_m,
+                            a.target_x,
+                        )
+                    })
+                };
+            if let Some((entries, idx_reg, kind, table_bases, tm, tx)) = resolved {
+                insn.dispatch_entries = Some(entries.clone());
+                insn.dispatch_kind = Some(kind.to_string());
+                insn.dispatch_idx_reg = Some(idx_reg);
+                insn.dispatch_table_bases = table_bases;
+                insn.dispatch_terminal = true;
+                insn.dispatch_forced_m = tm;
+                insn.dispatch_forced_x = tx;
+                let mut labeled_succ: Vec<(DecodeKey, &'static str)> = Vec::new();
+                for &e in &entries {
+                    if e == 0 {
+                        continue;
                     }
-                    let succ: Vec<DecodeKey> =
-                        labeled_succ.iter().map(|(k, _)| k.clone()).collect();
-                    graph.insert(DecodedInsn {
-                        key,
-                        insn,
-                        successors: succ,
-                    });
-                    for (s, sk) in labeled_succ {
-                        if !graph.contains(&s) {
-                            worklist.push((s, sk, pc as i64));
-                        }
+                    let eb = (e >> 16) & 0xFF;
+                    let e16 = e & 0xFFFF;
+                    if (kind == "long" || eb == bank)
+                        && (crate::rom::is_rom_address(mapping, eb, e16)
+                            || addr_in_reloc_region(eb, e16, reloc).is_some())
+                    {
+                        labeled_succ.push((DecodeKey::new(addr24(eb, e16), tm, tx), "jump"));
                     }
-                    continue;
                 }
+                let succ: Vec<DecodeKey> =
+                    labeled_succ.iter().map(|(k, _)| k.clone()).collect();
+                graph.insert(DecodedInsn {
+                    key,
+                    insn,
+                    successors: succ,
+                });
+                for (s, sk) in labeled_succ {
+                    if !graph.contains(&s) {
+                        worklist.push((s, sk, pc as i64));
+                    }
+                }
+                continue;
             }
         }
 

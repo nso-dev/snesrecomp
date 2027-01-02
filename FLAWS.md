@@ -103,3 +103,9 @@ Snapshot: 2027-01-02. Per-game overrides are in `systems/snes/repos/<game>/recom
 - **Root cause:** Earlier builds did not always add the reset vector as an analysis root.
 - **Affected games:** 14 games identified on 2026-12-28, including Demon's Crest.
 - **Status:** Fixed in the current analyzer: `architectural_roots` in `recompiler-rs/src/bin/analyze.rs` always adds the reset vector. No specific fix commit was identified.
+
+### Push-then-RTS/RTL table dispatch auto-discovery
+
+- **Symptom:** Games dispatching through `LDA table,X/Y ; [DEC A] ; PHA ; [SEP/REP] ; RTS/RTL` or split hi/lo byte tables left targets unlifted or forced the wrong M/X variant (`M1X1` hardcoded).
+- **Root cause:** `decoder.py` and `recompiler-rs/src/decoder.rs` only handled `PHA` dispatches when manually listed in `indirect_dispatch`, and `analyze.rs` / `codegen.py` hardcoded `SEP #$30` (`M1X1`).
+- **Status:** Fixed in `recompiler/v2/decoder.py`, `recompiler/v2/codegen.py`, `recompiler-rs/src/decoder.rs`, `recompiler-rs/src/insn.rs`, and `recompiler-rs/src/bin/analyze.rs` (auto-discovers 16-bit and split hi/lo/bank push-then-RTS/RTL tables with exact post-SEP/REP M/X state).
